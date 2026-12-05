@@ -1,10 +1,12 @@
-# Mobile Codex login environment
-export HOME=/root
+# Mobile Codex shell environment (root, or an account's own Linux user codex<N>)
+export HOME="${HOME:-/root}"
 export BROWSER=/usr/local/bin/mc-open
 export TERM=xterm-256color
 export COLORTERM=truecolor
 export LANG=C.UTF-8
 cd "$HOME" 2>/dev/null
+# an account's files are private to it
+[ "$(id -u 2>/dev/null)" = 0 ] || umask 077
 
 if [ ! -x /usr/local/bin/codex ]; then
   echo "Installing newest Codex…"
@@ -19,11 +21,12 @@ if [ ! -x /usr/local/bin/codex ]; then
 fi
 
 # landlock/seccomp sandboxing does not work under proot.
-mkdir -p "$HOME/.codex"
-if ! grep -qs '^sandbox_mode' "$HOME/.codex/config.toml"; then
-  { echo 'sandbox_mode = "danger-full-access"'; cat "$HOME/.codex/config.toml" 2>/dev/null; } > "$HOME/.codex/config.toml.new" \
-    && mv "$HOME/.codex/config.toml.new" "$HOME/.codex/config.toml"
+CH="${CODEX_HOME:-$HOME/.codex}"
+mkdir -p "$CH"
+if ! grep -qs '^sandbox_mode' "$CH/config.toml"; then
+  { echo 'sandbox_mode = "danger-full-access"'; cat "$CH/config.toml" 2>/dev/null; } > "$CH/config.toml.new" \
+    && mv "$CH/config.toml.new" "$CH/config.toml"
 fi
 
-echo "Type 'codex' to start."
+echo "You are $(id -un 2>/dev/null || echo root) (CODEX_HOME=$CH). Type 'codex' to start."
 echo "Sign in: 'codex login --device-auth' (or tap LOGIN)."

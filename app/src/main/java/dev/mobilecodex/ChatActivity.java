@@ -164,7 +164,7 @@ public class ChatActivity extends Activity implements CodexService.Listener {
         titleView.setOnLongClickListener(v -> {
             CodexService s = svc();
             // hidden debug screen: the live Codex TUI behind this conversation (Simple engine), else a shell
-            if (s != null && s.tui()) startActivity(new Intent(this, TuiActivity.class).putExtra(TuiActivity.EXTRA_THREAD, threadId));
+            if (s != null && s.tui(threadId)) startActivity(new Intent(this, TuiActivity.class).putExtra(TuiActivity.EXTRA_THREAD, threadId));
             else startActivity(new Intent(this, TerminalActivity.class));
             return true;
         });
@@ -509,8 +509,8 @@ public class ChatActivity extends Activity implements CodexService.Listener {
         String q = s.substring(1).toLowerCase();
         int n = 0;
         CodexService svc = svc();
-        boolean exec = svc != null && !svc.app() && !svc.tui();
-        boolean tui = svc != null && svc.tui();
+        boolean exec = svc != null && !svc.app(threadId) && !svc.tui(threadId);
+        boolean tui = svc != null && svc.tui(threadId);
         for (String[] cmd : SLASH) {
             if (!cmd[0].startsWith(q)) continue;
             String why = exec ? simpleLimit(cmd[0]) : null;
@@ -556,7 +556,7 @@ public class ChatActivity extends Activity implements CodexService.Listener {
         String arg = line.contains(" ") ? line.substring(line.indexOf(' ') + 1).trim() : "";
         switch (cmd) {
             case "new":
-                s.newThread((id, err) -> {
+                s.newThread(conv().engine, (id, err) -> {
                     if (id != null) startActivity(new Intent(this, ChatActivity.class).putExtra(EXTRA_THREAD, id));
                     else toast("Couldn't start: " + err);
                 });
@@ -573,25 +573,25 @@ public class ChatActivity extends Activity implements CodexService.Listener {
             case "compact": s.compact(threadId); break;
             case "review": s.review(threadId, arg); break;
             case "diff": runLocal("git status --short 2>&1; echo; git diff 2>&1 | head -c 20000", "git diff"); break;
-            case "pwd": local("Working directory: " + Linux.WORK_DIR); break;
+            case "pwd": local("Working directory: " + Linux.workDir()); break;
             case "init":
-                if (s.tui()) { s.tuiCommand(threadId, "/init"); local("Sent /init to Codex."); break; }
+                if (s.tui(threadId)) { s.tuiCommand(threadId, "/init"); local("Sent /init to Codex."); break; }
                 s.send(threadId, "Generate a file named AGENTS.md that serves as a contributor guide for this repository. "
                         + "Inspect the project first (structure, build/test commands, coding style, conventions) and keep it concise.");
                 break;
             case "mention": mention(); break;
             case "approvals":
-                if (s.tui()) { s.tuiCommand(threadId, "/approvals"); local("Sent /approvals to Codex (picker: long-press the title)."); break; }
-                if (!s.app()) { local("/approvals: " + simpleLimit("approvals")); break; }
+                if (s.tui(threadId)) { s.tuiCommand(threadId, "/approvals"); local("Sent /approvals to Codex (picker: long-press the title)."); break; }
+                if (!s.app(threadId)) { local("/approvals: " + simpleLimit("approvals")); break; }
                 approvals();
                 break;
             case "rename":
-                if (s.tui() && !arg.isEmpty()) { s.rename(threadId, arg); s.tuiCommand(threadId, "/rename " + arg); break; }
+                if (s.tui(threadId) && !arg.isEmpty()) { s.rename(threadId, arg); s.tuiCommand(threadId, "/rename " + arg); break; }
                 if (arg.isEmpty()) { input.setText("/rename "); input.setSelection(input.getText().length()); }
                 else s.rename(threadId, arg);
                 break;
             case "fork":
-                if (s.tui()) { s.tuiCommand(threadId, "/fork"); local("Sent /fork to Codex."); break; }
+                if (s.tui(threadId)) { s.tuiCommand(threadId, "/fork"); local("Sent /fork to Codex."); break; }
                 s.fork(threadId, (id, err) -> {
                     if (id != null) startActivity(new Intent(this, ChatActivity.class).putExtra(EXTRA_THREAD, id));
                     else toast("Fork failed: " + err);
@@ -606,12 +606,12 @@ public class ChatActivity extends Activity implements CodexService.Listener {
                 finish();
                 break;
             default: {
-                if (s.tui()) { // real Codex: hand any other slash command to the TUI itself
+                if (s.tui(threadId)) { // real Codex: hand any other slash command to the TUI itself
                     s.tuiCommand(threadId, line);
                     local(tuiPicker(cmd) ? "Sent " + line + " to Codex. It opens a picker: long-press the title to use it." : "Sent " + line + " to Codex.");
                     return;
                 }
-                if (!s.app() && simpleLimit(cmd) != null) { local("/" + cmd + ": " + simpleLimit(cmd)); return; }
+                if (!s.app(threadId) && simpleLimit(cmd) != null) { local("/" + cmd + ": " + simpleLimit(cmd)); return; }
                 for (String[] k : SLASH) if (k[0].equals(cmd)) { local("/" + cmd + " is not available on mobile."); return; }
                 local("Unknown command /" + cmd);
             }
@@ -641,7 +641,8 @@ public class ChatActivity extends Activity implements CodexService.Listener {
         CodexService.Item it = c.info("info", sb.toString());
         renderIncremental();
         new Thread(() -> {
-            Usage.Result r = Usage.fetch(this);
+            CodexService.Conv cv = conv();
+            Usage.Result r = Usage.fetch(this, cv == null || cv.profileN == 0 ? Linux.current : Profile.find(this, cv.profileN));
             ui.post(() -> {
                 String lim = Usage.describe(r);
                 String t = it.text.toString().replace("Limits: checking…", "Limits: " + lim);
@@ -668,7 +669,7 @@ public class ChatActivity extends Activity implements CodexService.Listener {
             String out = capture("find . -maxdepth 3 -type f -not -path '*/.git/*' 2>/dev/null | sed 's|^\\./||' | head -200");
             ui.post(() -> {
                 String[] files = out.trim().isEmpty() ? new String[0] : out.trim().split("\n");
-                if (files.length == 0) { local("No files in " + Linux.WORK_DIR + " yet."); return; }
+                if (files.length == 0) { local("No files in " + Linux.workDir() + " yet."); return; }
                 new AlertDialog.Builder(this).setTitle("Mention a file").setItems(files, (d, w) -> {
                     input.append("@" + files[w] + " ");
                     input.setSelection(input.getText().length());

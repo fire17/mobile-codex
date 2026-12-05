@@ -14,6 +14,16 @@ final class Prefs {
         return c.getSharedPreferences("mc", Context.MODE_PRIVATE).getString("engine2", "simple");
     }
 
+    /** Engine a codex session id was last used with (Past list resumes it on the same engine). */
+    static String sessionEngine(Context c, String sessionId, String dflt) {
+        return c.getSharedPreferences("mc", Context.MODE_PRIVATE).getString("seng:" + sessionId, dflt);
+    }
+
+    static void rememberSessionEngine(Context c, String sessionId, String engine) {
+        if (sessionId == null || engine == null) return;
+        c.getSharedPreferences("mc", Context.MODE_PRIVATE).edit().putString("seng:" + sessionId, engine).apply();
+    }
+
     static void setEngine(Context c, String e) {
         c.getSharedPreferences("mc", Context.MODE_PRIVATE).edit().putString("engine2", e).apply();
     }

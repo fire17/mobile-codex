@@ -25,10 +25,21 @@ import java.util.Set;
  * The user never has to see the terminal (it remains as a hidden debug screen).
  */
 final class TmuxEngine {
-    static final String SOCK = "/tmp/mc-tmux.sock";
     static final String CONF = "/etc/mc-tmux.conf";
-    static final String TMUX = "tmux -S " + SOCK;
     private static final int MAX_RESTARTS = 3;
+
+    /** One tmux server per account, run as that account's Linux user, on its own socket. */
+    final Profile prof;
+    final int n;
+    /** Full Package flavor: the complete Codex package (daemon allowed) instead of the bare binary + --no-daemon. */
+    final boolean full;
+    final String SOCK, TMUX;
+
+    static String sockFor(int n, boolean full) { return "/tmp/mc-tmux-" + n + (full ? "f" : "") + ".sock"; }
+    static String sockFor(int n) { return sockFor(n, false); }
+
+    /** Where the complete package lives (bin/codex next to codex-package.json, codex-resources/, codex-path/). */
+    static final String PKG_DIR = "/usr/local/lib/codex-pkg";
 
     private final CodexService svc;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -53,7 +64,19 @@ final class TmuxEngine {
 
     private final Map<String, Tail> tails = new java.util.concurrent.ConcurrentHashMap<>();
 
-    TmuxEngine(CodexService s) { svc = s; }
+    TmuxEngine(CodexService s, Profile p, boolean full) {
+        svc = s;
+        prof = p;
+        this.full = full;
+        n = p == null ? 0 : p.n;
+        SOCK = sockFor(n, full);
+        TMUX = "tmux -S " + SOCK;
+    }
+
+    private String engineName() { return full ? "full" : "simple"; }
+
+    /** Conversations served by this engine (its account and flavor only). */
+    private boolean mine(CodexService.Conv c) { return c.profileN == n && engineName().equals(c.engine); }
 
     private Tail tail(String id) {
         Tail t = tails.get(id);
@@ -74,18 +97,21 @@ final class TmuxEngine {
         new Thread(() -> {
             String err = null;
             try {
-                if (!new File(Linux.rootfs(svc), "usr/bin/tmux").exists()) {
+                if (full && !new File(Linux.rootfs(svc), PKG_DIR.substring(1) + "/codex-package.json").exists()) {
+                    err = "Full Package isn't installed yet (it installs at app start; reopen the app).";
+                }
+                if (err == null && !new File(Linux.rootfs(svc), "usr/bin/tmux").exists()) {
                     installing = true;
                     main.post(svc::changedAll);
-                    String out = capture("apk add --no-cache tmux 2>&1 | tail -3");
+                    // as root, once for all accounts; the binary is world-executable
+                    String out = captureRoot("apk add --no-cache tmux 2>&1 | tail -3; chmod 755 /usr/bin/tmux");
                     installing = false;
                     if (!new File(Linux.rootfs(svc), "usr/bin/tmux").exists()) err = "Couldn't install tmux: " + out.trim();
                 }
                 if (err == null) {
-                    Linux.writeRootFile(svc, "etc/mc-tmux.conf",
-                            "set -g exit-empty off\nset -g status off\nset -g history-limit 20000\n"
-                                    + "set -g default-terminal xterm-256color\nset -g escape-time 10\n"
-                                    + "set -g remain-on-exit on\nset -g window-size manual\n");
+                    captureRoot("printf '%s\\n' 'set -g exit-empty off' 'set -g status off' 'set -g history-limit 20000' "
+                            + "'set -g default-terminal xterm-256color' 'set -g escape-time 10' 'set -g remain-on-exit on' "
+                            + "'set -g window-size manual' > " + CONF + "; chmod 644 " + CONF + "; chmod 1777 /tmp");
                     if (!alive()) {
                         startHolder();
                         for (int i = 0; i < 60 && !alive(); i++) Thread.sleep(150);
@@ -108,7 +134,7 @@ final class TmuxEngine {
                     startPolling();
                     for (Runnable r : q) r.run();
                 } else {
-                    for (CodexService.Conv c : svc.convs.values()) if ("starting".equals(c.state)) {
+                    for (CodexService.Conv c : svc.convs.values()) if (mine(c) && "starting".equals(c.state)) {
                         c.state = "error";
                         c.info("error", e2);
                         svc.changedConv(c.id);
@@ -123,7 +149,7 @@ final class TmuxEngine {
         capture("rm -f " + SOCK); // only reached when no server answers on the socket
         // -D: server stays in the foreground of this long-lived proot, so --kill-on-exit of
         // short-lived client prootts never takes it down.
-        holder = Linux.userShell(svc, "unset NO_COLOR; exec tmux -S " + SOCK + " -f " + CONF + " -D", "TERM=xterm-256color").start();
+        holder = Linux.userShellAs(svc, prof, "unset NO_COLOR; exec tmux -S " + SOCK + " -f " + CONF + " -D", "TERM=xterm-256color").start();
         holder.getOutputStream().close();
         Process h = holder;
         Thread drain = new Thread(() -> {
@@ -139,7 +165,8 @@ final class TmuxEngine {
     }
 
     private boolean alive() {
-        return capture(TMUX + " list-sessions >/dev/null 2>&1; " + TMUX + " show -g exit-empty >/dev/null 2>&1 && echo up").contains("up");
+        // `display -p` only answers when a server is already listening on the socket (it never starts one)
+        return capture(TMUX + " display -p ok 2>/dev/null || " + TMUX + " list-sessions >/dev/null 2>&1 && echo ok").contains("ok");
     }
 
     void stop() {
@@ -154,9 +181,13 @@ final class TmuxEngine {
 
     static String sessionName(String id) { return "mc-" + id; }
 
-    private static String codexCmd(String model, String effort, String resumeArg) {
-        StringBuilder sb = new StringBuilder("unset NO_COLOR; cd " + Linux.WORK_DIR + " && exec /usr/local/bin/codex");
+    private String codexCmd(String model, String effort, String resumeArg) {
+        String bin = full ? PKG_DIR + "/bin/codex" : "/usr/local/bin/codex";
+        StringBuilder sb = new StringBuilder("unset NO_COLOR; cd \"$HOME/work\" 2>/dev/null || cd /root/work; exec " + bin);
         if (resumeArg != null) sb.append(" resume ").append(Linux.quote(resumeArg));
+        // Simple: the bare binary's TUI would otherwise start the shared app-server daemon, which needs the complete
+        // package ("this CLI has no complete local package"). Full Package runs from the package, so the daemon is allowed.
+        if (!full) sb.append(" --no-daemon");
         if (model != null) sb.append(" -m ").append(Linux.quote(model));
         if (effort != null) sb.append(" -c ").append(Linux.quote("model_reasoning_effort=\"" + effort + "\""));
         sb.append(" -s danger-full-access -a never");
@@ -170,6 +201,8 @@ final class TmuxEngine {
     private void start(String sessionId, CodexService.IdCallback cb) {
         String id = Long.toString(System.currentTimeMillis(), 36);
         CodexService.Conv c = new CodexService.Conv(id);
+        c.profileN = n;
+        c.engine = engineName();
         c.loaded = true;
         c.state = "starting";
         c.sessionId = sessionId;
@@ -261,12 +294,10 @@ final class TmuxEngine {
         String name = sessionName(c.id);
         new Thread(() -> {
             try {
-                // bracketed paste keeps newlines inside the message and avoids shell quoting entirely
-                File f = new File(Linux.rootfs(svc), "tmp/mc-in-" + c.id + ".txt");
-                try (FileOutputStream o = new FileOutputStream(f)) { o.write(text.getBytes(StandardCharsets.UTF_8)); }
-                capture(TMUX + " load-buffer -b in" + c.id + " /tmp/mc-in-" + c.id + ".txt"
+                // bracketed paste keeps newlines inside the message; the text goes in on stdin (no quoting, no temp file)
+                captureWithInput(TMUX + " load-buffer -b in" + c.id + " -"
                         + " && " + TMUX + " paste-buffer -p -d -b in" + c.id + " -t " + name
-                        + " && sleep 0.4 && " + TMUX + " send-keys -t " + name + " Enter; rm -f /tmp/mc-in-" + c.id + ".txt");
+                        + " && sleep 0.4 && " + TMUX + " send-keys -t " + name + " Enter", text);
             } catch (Exception e) {
                 main.post(() -> { c.info("error", "Couldn't send: " + e.getMessage()); svc.changedConv(c.id); });
             }
@@ -327,6 +358,8 @@ final class TmuxEngine {
             CodexService.Conv c = svc.convs.get(id);
             if (c == null) { // tmux session from an earlier app process: adopt it
                 c = new CodexService.Conv(id);
+                c.profileN = n;
+                c.engine = engineName();
                 c.loaded = true;
                 c.title = "Codex session";
                 c.state = "idle";
@@ -375,6 +408,7 @@ final class TmuxEngine {
         // conversations whose tmux session is gone (killed outside the app)
         List<String> gone = new ArrayList<>();
         for (CodexService.Conv c : svc.convs.values()) {
+            if (!mine(c)) continue;
             Tail t = tails.get(c.id);
             if (!found.containsKey(c.id) && !"starting".equals(c.state) && (t == null || now - t.since > 20000)) gone.add(c.id);
         }
@@ -384,7 +418,7 @@ final class TmuxEngine {
 
     // ------------------------------------------------------------ rollout files
 
-    private File sessionsDir() { return new File(Linux.rootfs(svc), "root/.codex/sessions"); }
+    private File sessionsDir() { return new File(Linux.hostCodexHome(svc, prof), "sessions"); }
 
     private File findRolloutById(String uuid) {
         List<File> all = new ArrayList<>();
@@ -423,6 +457,7 @@ final class TmuxEngine {
             t.rolloutPath = best.getAbsolutePath();
             String n = best.getName();
             if (n.length() > 42) c.sessionId = n.substring(n.length() - 42, n.length() - 6); // ...-<uuid>.jsonl
+            Prefs.rememberSessionEngine(svc, c.sessionId, c.engine);
         }
     }
 
@@ -463,7 +498,7 @@ final class TmuxEngine {
             case "session_meta": {
                 JSONObject meta = p.optJSONObject("meta") != null ? p.optJSONObject("meta") : p;
                 String sid = meta.optString("id", null);
-                if (sid != null && !sid.isEmpty()) c.sessionId = sid;
+                if (sid != null && !sid.isEmpty()) { c.sessionId = sid; Prefs.rememberSessionEngine(svc, sid, c.engine); }
                 return false;
             }
             case "turn_context": {
@@ -680,7 +715,7 @@ final class TmuxEngine {
 
     // ------------------------------------------------------------ helpers
 
-    static String attachScript(String id) { return "exec " + TMUX + " attach -t " + sessionName(id); }
+    String attachScript(String id) { return "exec " + TMUX + " attach -t " + sessionName(id); }
 
     private static boolean eq(String a, String b) { return a == null ? b == null : a.equals(b); }
 
@@ -695,10 +730,20 @@ final class TmuxEngine {
         return String.join("\n", keep);
     }
 
-    String capture(String script) {
+    String capture(String script) { return run(Linux.userShellAs(svc, prof, script, "TERM=xterm-256color"), null); }
+
+    private String captureRoot(String script) { return run(Linux.sh(svc, script), null); }
+
+    /** Runs as this account's user, feeding {@code stdin} (e.g. a message for tmux load-buffer -). */
+    private String captureWithInput(String script, String stdin) {
+        return run(Linux.userShellAs(svc, prof, script, "TERM=xterm-256color"), stdin);
+    }
+
+    private String run(ProcessBuilder pb, String stdin) {
         StringBuilder sb = new StringBuilder();
         try {
-            Process p = Linux.userShell(svc, script, "TERM=xterm-256color").start();
+            Process p = pb.start();
+            if (stdin != null) p.getOutputStream().write(stdin.getBytes(StandardCharsets.UTF_8));
             p.getOutputStream().close();
             try (InputStream in = p.getInputStream()) {
                 byte[] buf = new byte[8192];

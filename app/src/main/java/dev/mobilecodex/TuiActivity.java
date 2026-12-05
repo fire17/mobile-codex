@@ -149,7 +149,11 @@ public class TuiActivity extends Activity implements TerminalSessionClient, Term
         CodexService s = CodexService.get();
         CodexService.Conv c = s == null ? null : s.convs.get(threadId);
         if (c != null) title.setText(c.title);
-        String[] argv = Linux.userShellArgv(this, TmuxEngine.attachScript(threadId));
+        TmuxEngine eng = s == null || c == null || !s.tui(c) ? null : s.tmuxOf(c);
+        Profile p = c == null ? Linux.current : Profile.find(this, c.profileN);
+        String script = eng != null ? eng.attachScript(threadId)
+                : "exec tmux -S " + TmuxEngine.sockFor(p == null ? 0 : p.n) + " attach -t " + TmuxEngine.sessionName(threadId);
+        String[] argv = Linux.userShellArgv(this, p, script);
         session = new TerminalSession(argv[0], getFilesDir().getAbsolutePath(), argv, Linux.procEnv(this), 3000, this);
         view.attachSession(session);
     }
@@ -198,7 +202,8 @@ public class TuiActivity extends Activity implements TerminalSessionClient, Term
     @Override public void onSessionFinished(TerminalSession s) {
         // debug view only: the tmux client ended; the app restarts Codex itself if it died
         CodexService svc = CodexService.get();
-        if (svc != null) svc.tmux.poll();
+        CodexService.Conv cv = svc == null ? null : svc.convs.get(threadId);
+        if (cv != null && svc.tui(cv)) svc.tmuxOf(cv).poll();
         if (!isFinishing()) finish();
     }
     @Override public void onCopyTextToClipboard(TerminalSession s, String text) {

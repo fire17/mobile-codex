@@ -159,31 +159,24 @@ public class TerminalActivity extends Activity implements TerminalSessionClient,
         }
     }
 
+    static final String EXTRA_PROFILE = "profile";
+
+    /** Debug shell as the selected account's Linux user (root when no account is selected). */
     private void startSession() {
         String files = getFilesDir().getAbsolutePath();
-        String nativeDir = getApplicationInfo().nativeLibraryDir;
-        String rootfs = Bootstrap.rootfs(this).getAbsolutePath();
-        String proot = nativeDir + "/libproot.so";
-
-        String[] args = {
-                proot, "--kill-on-exit", "--link2symlink", "-0", "-L", "--sysvipc",
-                "-r", rootfs,
-                "-b", "/dev", "-b", "/proc", "-b", "/sys", "-b", "/proc/self/fd:/dev/fd",
-                "-b", rootfs + "/tmp:/dev/shm",
-                "-w", "/root",
-                "/usr/bin/env", "-i", "HOME=/root", "TERM=xterm-256color",
-                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                "/bin/sh", "-l"
-        };
-        String[] env = {
-                "LD_LIBRARY_PATH=" + files + "/lib:" + nativeDir,
-                "PROOT_LOADER=" + nativeDir + "/libproot-loader.so",
-                "PROOT_TMP_DIR=" + files + "/tmp",
-                "TMPDIR=" + files + "/tmp",
-                "HOME=" + files,
-                "TERM=xterm-256color",
-                "LANG=C.UTF-8",
-        };
+        Linux.chooseProot(this); // fast after the first call in this process
+        Profile p = Profile.find(this, getIntent().getIntExtra(EXTRA_PROFILE, 0));
+        java.util.List<String> a = Linux.prootArgs(this, p, "xterm-256color");
+        String proot = a.get(0);
+        a.add("/bin/sh");
+        a.add("-l");
+        String[] args = a.toArray(new String[0]);
+        java.util.List<String> e = new java.util.ArrayList<>(java.util.Arrays.asList(Linux.hostEnv(this)));
+        e.add("TMPDIR=" + files + "/tmp");
+        e.add("HOME=" + files);
+        e.add("TERM=xterm-256color");
+        e.add("LANG=C.UTF-8");
+        String[] env = e.toArray(new String[0]);
         session = new TerminalSession(proot, files, args, env, 3000, this);
         terminalView.attachSession(session);
     }

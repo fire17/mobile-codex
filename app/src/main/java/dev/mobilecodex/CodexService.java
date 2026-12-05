@@ -59,6 +59,8 @@ public class CodexService extends Service implements AppServer.Handler {
         String sessionId;               // Exec engine: codex session id for `exec resume`
         String preview = "";            // Simple (tmux) engine: last lines of the TUI
         final long created = System.currentTimeMillis();
+        int profileN = Linux.current == null ? 0 : Linux.current.n; // the account this conversation runs as
+        String engine = "simple";       // simple | full | exec | appserver, fixed for the conversation's life
         String state = "idle";          // running, idle, approval, error, notLoaded
         String turnId;
         String lastError;
@@ -113,9 +115,65 @@ public class CodexService extends Service implements AppServer.Handler {
     final List<JSONObject> models = new ArrayList<>();        // model/list result (Model objects)
     final List<Approval> approvals = new ArrayList<>();
     String serverError;
-    /** "simple" (Codex TUI in tmux, default), "exec" (codex exec per turn) or "appserver". */
-    String engine = "simple";
-    TmuxEngine tmux;
+    static final String[] ENGINES = {"simple", "full", "exec", "appserver"};
+
+    static String engineTag(String e) {
+        switch (e == null ? "" : e) {
+            case "full": return "Full";
+            case "exec": return "Exec";
+            case "appserver": return "AppSrv";
+            default: return "Simple";
+        }
+    }
+
+    /** Tmux engines (Simple = bare codex --no-daemon, Full = complete package): one per account and flavor. */
+    private final Map<String, TmuxEngine> tmuxes = new java.util.HashMap<>();
+    /** Account the app-server process belongs to. */
+    private int serverProfile = -1;
+
+    TmuxEngine tmuxFor(int n, boolean full) {
+        String key = n + (full ? "f" : "s");
+        TmuxEngine t = tmuxes.get(key);
+        if (t == null) {
+            Profile p = n == 0 ? null : Profile.find(this, n);
+            t = new TmuxEngine(this, p, full);
+            tmuxes.put(key, t);
+        }
+        return t;
+    }
+
+    TmuxEngine tmuxOf(Conv c) { return tmuxFor(c.profileN, "full".equals(c.engine)); }
+
+    static boolean isTui(String e) { return "simple".equals(e) || "full".equals(e); }
+
+    static int curN() { return Linux.current == null ? 0 : Linux.current.n; }
+
+    /** Conversations of the account currently shown (the list screen). */
+    List<Conv> visibleConvs() {
+        List<Conv> out = new ArrayList<>();
+        int n = curN();
+        for (Conv c : convs.values()) if (c.profileN == n) out.add(c);
+        return out;
+    }
+
+    /** The account was switched in the UI: App Server follows it, past lists reload. */
+    void onProfileChanged() {
+        past.clear();
+        refreshPast();
+        refreshForeground();
+        changed(null);
+    }
+
+    /** App-server conversations need the app-server of THEIR account; restart it if another account owns it. */
+    private void ensureServerFor(int n) {
+        if (server != null && server.isAlive() && serverProfile == n) return;
+        if (server != null) {
+            AppServer old = server; server = null; restarts = 99; old.stop();
+            for (Conv c : convs.values()) if ("appserver".equals(c.engine) && c.profileN != n) { c.loaded = false; if ("running".equals(c.state)) c.state = "idle"; }
+        }
+        restarts = 0;
+        startServer(n);
+    }
     boolean fellBack;   // app-server failed to start -> using Simple
     private ExecEngine exec;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -135,34 +193,16 @@ public class CodexService extends Service implements AppServer.Handler {
         wake.setReferenceCounted(false);
         startForeground(3, notification());
         exec = new ExecEngine(this);
-        tmux = new TmuxEngine(this);
-        engine = Prefs.engine(this);
-        if (app()) startServer();
-        else { exec.refreshPast(); if (tui()) tmux.ensure(null); }
+        exec.refreshPast();
     }
 
-    boolean app() { return "appserver".equals(engine) && !fellBack; }
+    /** Engine of a conversation (null-safe). */
+    private static String eng(Conv c) { return c == null ? "simple" : c.engine; }
 
-    /** Simple engine = real Codex TUI in tmux. */
-    boolean tui() { return "simple".equals(engine); }
-
-    /** Settings changed: switch engines. Open conversations of the other engine are closed. */
-    void setEngine(String e) {
-        if (e.equals(engine) && !fellBack) return;
-        exec.stopAll();
-        if (server != null) { AppServer old = server; server = null; restarts = 99; old.stop(); }
-        if (!"simple".equals(e)) tmux.stop();
-        convs.clear();
-        approvals.clear();
-        past.clear();
-        engine = e;
-        fellBack = false;
-        restarts = 0;
-        if (app()) startServer();
-        else { exec.refreshPast(); if (tui()) tmux.ensure(null); }
-        refreshForeground();
-        changed(null);
-    }
+    boolean app(Conv c) { return "appserver".equals(eng(c)); }
+    boolean tui(Conv c) { return isTui(eng(c)); }
+    boolean tui(String threadId) { return tui(convs.get(threadId)); }
+    boolean app(String threadId) { return app(convs.get(threadId)); }
 
     void changedAll() { changed(null); }
     void changedConv(String id) { changed(id); }
@@ -170,7 +210,6 @@ public class CodexService extends Service implements AppServer.Handler {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         startForeground(3, notification());
-        if (app() && (server == null || !server.isAlive())) startServer();
         return START_STICKY;
     }
 
@@ -179,7 +218,7 @@ public class CodexService extends Service implements AppServer.Handler {
         instance = null;
         if (server != null) server.stop();
         exec.stopAll();
-        tmux.stop();
+        for (TmuxEngine t : tmuxes.values()) t.stop();
         if (wake.isHeld()) wake.release();
         super.onDestroy();
     }
@@ -214,20 +253,22 @@ public class CodexService extends Service implements AppServer.Handler {
 
     // ------------------------------------------------------------ server lifecycle
 
-    private void startServer() {
+    private void startServer(int n) {
+        serverProfile = n;
+        Profile keep = Linux.current;
+        Linux.current = n == 0 ? null : Profile.find(this, n); // AppServer launches via Linux.codexProcess -> this account
         server = new AppServer(this, this);
-        serverError = null;
         server.start((r, err) -> main.post(() -> {
             if (err != null) {
                 serverError = err;
-                // App Server unavailable: fall back to Simple automatically
+                // App Server unavailable: its empty conversations fall back to Exec
                 fellBack = true;
-                engine = "exec";
                 whenReady.clear();
-                exec.refreshPast();
+                for (Conv c : convs.values()) if ("appserver".equals(c.engine) && c.items.isEmpty()) c.engine = "exec";
                 changed(null);
                 return;
             }
+            fellBack = false;
             restarts = 0;
             List<Runnable> q = new ArrayList<>(whenReady);
             whenReady.clear();
@@ -235,8 +276,10 @@ public class CodexService extends Service implements AppServer.Handler {
             loadModels();
             refreshPast();
             // re-attach conversations after a restart
-            for (Conv c : convs.values()) if (c.loaded) { c.loaded = false; resume(c.id, null); }
+            for (Conv c : convs.values()) if (c.loaded && "appserver".equals(c.engine) && c.profileN == n) { c.loaded = false; resume(c.id, "appserver", null); }
         }));
+        Linux.current = keep;
+        serverError = null;
     }
 
     @Override
@@ -248,7 +291,10 @@ public class CodexService extends Service implements AppServer.Handler {
             }
             refreshForeground();
             changed(null);
-            if (instance == this && app() && restarts++ < 5) main.postDelayed(this::startServer, 1500L * restarts);
+            boolean any = false;
+            for (Conv c : convs.values()) if ("appserver".equals(c.engine)) any = true;
+            int n = serverProfile;
+            if (instance == this && any && restarts++ < 5) main.postDelayed(() -> startServer(n), 1500L * restarts);
         });
     }
 
@@ -266,7 +312,7 @@ public class CodexService extends Service implements AppServer.Handler {
     // ------------------------------------------------------------ public API (main thread)
 
     void loadModels() {
-        if (!app()) { loadModelsOnce(); return; }
+        if (!ready()) { loadModelsOnce(); return; }
         call("model/list", new JSONObject(), (r, err) -> {
             if (r == null) return;
             models.clear();
@@ -301,8 +347,12 @@ public class CodexService extends Service implements AppServer.Handler {
         });
     }
 
+    /** Past sessions come from the account's rollout files (every engine writes them). */
     void refreshPast() {
-        if (!app()) { exec.refreshPast(); return; }
+        exec.refreshPast();
+    }
+
+    private void refreshPastFromServer() {
         JSONObject p = new JSONObject();
         try { p.put("limit", 30); } catch (Exception ignored) {}
         call("thread/list", p, (r, err) -> {
@@ -316,12 +366,16 @@ public class CodexService extends Service implements AppServer.Handler {
 
     interface IdCallback { void done(String threadId, String error); }
 
-    void newThread(IdCallback cb) {
-        if (tui()) { tmux.newThread(cb); return; }
-        if (!app()) { exec.newThread(cb); return; }
+    /** New conversation on the given engine for the account shown. Remembers it as the default. */
+    void newThread(String engine, IdCallback cb) {
+        Prefs.setEngine(this, engine);
+        int n = curN();
+        if (isTui(engine)) { tmuxFor(n, "full".equals(engine)).newThread(cb); return; }
+        if ("exec".equals(engine)) { exec.newThread(cb); return; }
+        ensureServerFor(n);
         JSONObject p = new JSONObject();
         try {
-            p.put("cwd", Linux.WORK_DIR).put("approvalPolicy", "never").put("sandbox", "danger-full-access");
+            p.put("cwd", Linux.workDir()).put("approvalPolicy", "never").put("sandbox", "danger-full-access");
         } catch (Exception ignored) {}
         call("thread/start", p, (r, err) -> {
             if (r == null) { if (cb != null) cb.done(null, err); return; }
@@ -331,19 +385,24 @@ public class CodexService extends Service implements AppServer.Handler {
         });
     }
 
-    void resume(String threadId, IdCallback cb) {
-        if (tui()) {
-            Conv open = convs.get(threadId);
-            if (open != null) { if (cb != null) cb.done(threadId, null); return; }
-            tmux.resume(threadId, cb);
-            return;
-        }
-        if (!app()) { exec.resume(threadId, cb); return; }
+    void newThread(IdCallback cb) { newThread(Prefs.engine(this), cb); }
+
+    void resume(String threadId, IdCallback cb) { resume(threadId, Prefs.engine(this), cb); }
+
+    /** Resume a past session on the given engine (it then keeps that engine). */
+    void resume(String threadId, String engine, IdCallback cb) {
+        Conv open = convs.get(threadId);
+        if (open == null) for (Conv c : convs.values()) if (threadId.equals(c.sessionId)) open = c;
+        if (open != null && open.loaded && !"appserver".equals(engine)) { if (cb != null) cb.done(open.id, null); return; }
+        int n = curN();
+        if (isTui(engine)) { tmuxFor(n, "full".equals(engine)).resume(threadId, cb); return; }
+        if ("exec".equals(engine)) { exec.resume(threadId, cb); return; }
+        ensureServerFor(open != null ? open.profileN : n);
         Conv existing = convs.get(threadId);
         if (existing != null && existing.loaded) { if (cb != null) cb.done(threadId, null); return; }
         JSONObject p = new JSONObject();
         try {
-            p.put("threadId", threadId).put("cwd", Linux.WORK_DIR).put("approvalPolicy", "never").put("sandbox", "danger-full-access");
+            p.put("threadId", threadId).put("cwd", Linux.workDir()).put("approvalPolicy", "never").put("sandbox", "danger-full-access");
         } catch (Exception ignored) {}
         call("thread/resume", p, (r, err) -> {
             if (r == null) { if (cb != null) cb.done(null, err); return; }
@@ -366,7 +425,8 @@ public class CodexService extends Service implements AppServer.Handler {
         JSONObject t = r.optJSONObject("thread");
         String id = t.optString("id");
         Conv c = convs.get(id);
-        if (c == null) { c = new Conv(id); convs.put(id, c); }
+        if (c == null) { c = new Conv(id); c.engine = "appserver"; c.profileN = serverProfile; convs.put(id, c); }
+        Prefs.rememberSessionEngine(this, id, "appserver");
         c.loaded = true;
         c.model = r.optString("model", c.model);
         if (!r.isNull("reasoningEffort")) c.effort = r.optString("reasoningEffort", c.effort);
@@ -381,8 +441,9 @@ public class CodexService extends Service implements AppServer.Handler {
         Conv c = convs.get(threadId);
         if (c == null) return;
         if (c.items.isEmpty() || "New chat".equals(c.title)) c.title = oneLine(text);
-        if (tui()) { tmux.send(c, text); return; }
-        if (!app()) { exec.send(c, text); return; }
+        if (tui(c)) { tmuxOf(c).send(c, text); return; }
+        if (!app(c)) { exec.send(c, text); return; }
+        if (serverProfile != c.profileN) ensureServerFor(c.profileN);
         JSONObject p = new JSONObject();
         try {
             p.put("threadId", threadId)
@@ -414,8 +475,8 @@ public class CodexService extends Service implements AppServer.Handler {
 
     void interrupt(String threadId) {
         Conv c = convs.get(threadId);
-        if (c != null && tui()) { tmux.interrupt(c); return; }
-        if (c != null && !app()) { exec.interrupt(c); return; }
+        if (c != null && tui(c)) { tmuxOf(c).interrupt(c); return; }
+        if (c != null && !app(c)) { exec.interrupt(c); return; }
         if (c == null || c.turnId == null) return;
         JSONObject p = new JSONObject();
         try { p.put("threadId", threadId).put("turnId", c.turnId); } catch (Exception ignored) {}
@@ -426,8 +487,8 @@ public class CodexService extends Service implements AppServer.Handler {
     void close(String threadId) {
         Conv c = convs.get(threadId);
         if (c == null) return;
-        if (tui()) { tmux.close(c); refreshForeground(); changed(null); return; }
-        if (!app()) { exec.close(c); refreshForeground(); changed(null); refreshPast(); return; }
+        if (tui(c)) { tmuxOf(c).close(c); refreshForeground(); changed(null); refreshPast(); return; }
+        if (!app(c)) { exec.close(c); refreshForeground(); changed(null); refreshPast(); return; }
         if ("running".equals(c.state)) interrupt(threadId);
         JSONObject p = new JSONObject();
         try { p.put("threadId", threadId); } catch (Exception ignored) {}
@@ -439,7 +500,7 @@ public class CodexService extends Service implements AppServer.Handler {
     }
 
     void fork(String threadId, IdCallback cb) {
-        if (!app()) { if (cb != null) cb.done(null, "Fork needs the App Server engine"); return; }
+        if (!app(threadId)) { if (cb != null) cb.done(null, "Fork needs the App Server engine"); return; }
         JSONObject p = new JSONObject();
         try { p.put("threadId", threadId); } catch (Exception ignored) {}
         call("thread/fork", p, (r, err) -> {
@@ -453,7 +514,7 @@ public class CodexService extends Service implements AppServer.Handler {
     }
 
     void archive(String threadId) {
-        if (!app()) { close(threadId); return; }
+        if (!app(threadId)) { close(threadId); return; }
         JSONObject p = new JSONObject();
         try { p.put("threadId", threadId); } catch (Exception ignored) {}
         if (convs.containsKey(threadId)) close(threadId);
@@ -462,8 +523,8 @@ public class CodexService extends Service implements AppServer.Handler {
 
     void compact(String threadId) {
         Conv c = convs.get(threadId);
-        if (tui()) { if (c != null) { c.info("info", "Compacting conversation…"); tmux.typeCommand(c, "/compact"); changed(threadId); } return; }
-        if (!app()) {
+        if (tui(c)) { if (c != null) { c.info("info", "Compacting conversation…"); tmuxOf(c).typeCommand(c, "/compact"); changed(threadId); } return; }
+        if (!app(c)) {
             if (c != null) { exec.send(c, "Summarize our conversation so far in a compact form I can keep working from."); }
             return;
         }
@@ -477,14 +538,14 @@ public class CodexService extends Service implements AppServer.Handler {
 
     void review(String threadId, String instructions) {
         Conv c = convs.get(threadId);
-        if (tui()) {
+        if (tui(c)) {
             if (c == null) return;
-            if (instructions == null || instructions.isEmpty()) { c.info("info", "Opening Codex review (choose the target in the debug terminal if asked)…"); tmux.typeCommand(c, "/review"); }
-            else tmux.send(c, "Review the current code changes. " + instructions);
+            if (instructions == null || instructions.isEmpty()) { c.info("info", "Opening Codex review (choose the target in the debug terminal if asked)…"); tmuxOf(c).typeCommand(c, "/review"); }
+            else tmuxOf(c).send(c, "Review the current code changes. " + instructions);
             changed(threadId);
             return;
         }
-        if (!app()) { if (c != null) exec.review(c, instructions); return; }
+        if (!app(c)) { if (c != null) exec.review(c, instructions); return; }
         JSONObject p = new JSONObject();
         try {
             JSONObject target = instructions == null || instructions.isEmpty()
@@ -515,7 +576,7 @@ public class CodexService extends Service implements AppServer.Handler {
     void rename(String threadId, String name) {
         Conv c = convs.get(threadId);
         if (c != null) { c.title = name; changed(threadId); changed(null); }
-        if (!app()) return; // Simple: ChatActivity also types /rename into Codex
+        if (!app(c)) return; // TUI engines: ChatActivity also types /rename into Codex
         JSONObject p = new JSONObject();
         try { p.put("threadId", threadId).put("name", name); } catch (Exception ignored) {}
         call("thread/name/set", p, null);
@@ -524,7 +585,7 @@ public class CodexService extends Service implements AppServer.Handler {
     /** Simple engine: type one of Codex's own slash commands into the TUI. */
     void tuiCommand(String threadId, String cmd) {
         Conv c = convs.get(threadId);
-        if (c != null && tui()) tmux.typeCommand(c, cmd);
+        if (c != null && tui(c)) tmuxOf(c).typeCommand(c, cmd);
     }
 
     void rpc(String method, JSONObject params, AppServer.Callback cb) { call(method, params, cb); }

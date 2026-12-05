@@ -46,7 +46,16 @@ final class AppServer {
     synchronized void start(Callback onReady) {
         if (proc != null) { if (onReady != null) onReady.done(null, ready ? null : "starting"); return; }
         try {
-            Process p = Linux.codexProcess(ctx, true, "app-server").start();
+            ProcessBuilder pb = Linux.codexProcess(ctx, Linux.current, "app-server"); // as the account's Linux user
+            pb.redirectErrorStream(false); // keep stderr out of the JSON-RPC stream
+            Process p = pb.start();
+            final java.io.InputStream err = p.getErrorStream();
+            Thread drainErr = new Thread(() -> {
+                byte[] b = new byte[4096];
+                try { while (err.read(b) > 0) { /* discard */ } } catch (Exception ignored) {}
+            });
+            drainErr.setDaemon(true);
+            drainErr.start();
             proc = p;
             out = p.getOutputStream();
             Thread reader = new Thread(() -> readLoop(p), "app-server-reader");

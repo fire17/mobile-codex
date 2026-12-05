@@ -36,6 +36,7 @@ final class ExecEngine {
 
     void newThread(CodexService.IdCallback cb) {
         CodexService.Conv c = new CodexService.Conv("exec-" + System.currentTimeMillis() + "-" + (++counter));
+        c.engine = "exec";
         c.loaded = true;
         svc.convs.put(c.id, c);
         svc.changedAll();
@@ -47,6 +48,7 @@ final class ExecEngine {
         CodexService.Conv c = svc.convs.get(sessionId);
         if (c == null) {
             c = new CodexService.Conv(sessionId);
+            c.engine = "exec";
             c.sessionId = sessionId;
             c.loaded = true;
             for (JSONObject p : svc.past) if (sessionId.equals(p.optString("id"))) c.title = CodexService.oneLine(p.optString("preview", c.title));
@@ -116,7 +118,8 @@ final class ExecEngine {
             int code = -1;
             StringBuilder tail = new StringBuilder();
             try {
-                Process p = Linux.codexProcess(svc, args.toArray(new String[0])).start();
+                Profile who = c.profileN == 0 ? null : Profile.find(svc, c.profileN);
+                Process p = Linux.codexProcess(svc, who, args.toArray(new String[0])).start(); // as the conversation's account
                 procs.put(c.id, p);
                 p.getOutputStream().close();
                 try (BufferedReader in = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
@@ -173,6 +176,7 @@ final class ExecEngine {
         switch (type) {
             case "thread.started":
                 if (c.sessionId == null) c.sessionId = ev.optString("thread_id", null);
+                Prefs.rememberSessionEngine(svc, c.sessionId, "exec");
                 break;
             case "turn.completed": {
                 JSONObject u = ev.optJSONObject("usage");
@@ -284,7 +288,8 @@ final class ExecEngine {
     /** Past sessions from the rollout files Codex writes under $CODEX_HOME/sessions. */
     void refreshPast() {
         new Thread(() -> {
-            String out = capture("d=\"${CODEX_HOME:-$HOME/.codex}/sessions\"; [ -d \"$d\" ] && find \"$d\" -name 'rollout-*.jsonl' 2>/dev/null | sort -r | head -30");
+            // the account shown (its own CODEX_HOME via the per-user shell)
+            String out = capture("d=\"${CODEX_HOME:-$HOME/.codex}/sessions\"; [ -d \"$d\" ] && find \"$d\" -name 'rollout-*.jsonl' 2>/dev/null | sed 's|.*/||' | sort -r | head -30");
             List<JSONObject> list = new ArrayList<>();
             for (String path : out.split("\n")) {
                 path = path.trim();

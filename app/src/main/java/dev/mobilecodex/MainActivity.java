@@ -1,11 +1,13 @@
 package dev.mobilecodex;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.NotificationManager;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -22,6 +24,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -35,11 +38,17 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.DateFormat;
 import java.util.Date;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import org.json.JSONObject;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Native front screen: background Linux + Codex setup, ChatGPT sign-in, then a minimal chat. */
+/**
+ * Native front screen: background Linux + Codex setup, then the Accounts screen. Every account is a
+ * real Linux user codex<N> in the shared rootfs (see Profile); its home/usage and chat run as that user.
+ */
 public class MainActivity extends Activity implements CodexService.Listener {
     private static final int BG = Color.rgb(13, 13, 13);
     private static final int FG = Color.rgb(236, 236, 236);
@@ -48,12 +57,23 @@ public class MainActivity extends Activity implements CodexService.Listener {
     private static final int BUBBLE_AI = Color.rgb(28, 28, 30);
 
     static final String INSTALL_SCRIPT =
-            "set -e; mkdir -p /usr/local/bin /root/.codex /root/work; cd /tmp; "
+            "set -e; mkdir -p /usr/local/bin /home; chmod 1777 /tmp; cd /tmp; "
             + "wget -q -O c.tgz https://github.com/openai/codex/releases/latest/download/codex-aarch64-unknown-linux-musl.tar.gz; "
             + "tar xzf c.tgz; mv -f codex-aarch64-unknown-linux-musl /usr/local/bin/codex; chmod 755 /usr/local/bin/codex; rm -f c.tgz; "
-            + "grep -qs '^sandbox_mode' /root/.codex/config.toml || "
-            + "{ echo 'sandbox_mode = \"danger-full-access\"'; cat /root/.codex/config.toml 2>/dev/null; } > /root/.codex/c.new && mv /root/.codex/c.new /root/.codex/config.toml; "
             + "/usr/local/bin/codex --version";
+
+    /**
+     * Full Package engine: the official complete package (codex-package.json + bin/codex, bin/codex-code-mode-host,
+     * bin/codex-exec-server, codex-path/rg, codex-resources/bwrap, ...) in its own dir, world-readable/executable.
+     * Installed next to the bare binary; never touches any account's .codex home.
+     */
+    static final String PKG_SCRIPT =
+            "set -e; D=" + TmuxEngine.PKG_DIR + "; cd /tmp; rm -rf /tmp/mc-pkg; mkdir -p /tmp/mc-pkg; "
+            + "wget -q -O /tmp/mc-pkg.tgz https://github.com/openai/codex/releases/latest/download/codex-package-aarch64-unknown-linux-musl.tar.gz; "
+            + "tar xzf /tmp/mc-pkg.tgz -C /tmp/mc-pkg; rm -f /tmp/mc-pkg.tgz; "
+            + "test -f /tmp/mc-pkg/codex-package.json && test -x /tmp/mc-pkg/bin/codex; "
+            + "rm -rf \"$D\"; mkdir -p \"$(dirname \"$D\")\"; mv /tmp/mc-pkg \"$D\"; chmod -R a+rX \"$D\"; "
+            + "echo MC_PKG_OK";
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private SharedPreferences prefs;
@@ -66,7 +86,7 @@ public class MainActivity extends Activity implements CodexService.Listener {
     private boolean urlOpened, loginStarted;
     private boolean chatStarted;
 
-    // home screen (after sign-in): usage card + conversations card
+    // home screen (after sign-in): usage card + conversations card (chats are ChatActivity)
     private View homeRoot;
     private LinearLayout sessionsBox;
     private TextView engineLine;
@@ -78,6 +98,21 @@ public class MainActivity extends Activity implements CodexService.Listener {
     private boolean ready;
     private LinearLayout notifyBox;
     static final String EXTRA_SIGNED_IN = "signedIn";
+
+    // accounts
+    private View welcomeRoot;
+    private LinearLayout accountsBox;
+    private TextView subtitle;
+    private Profile cur; // the account whose home + chat are showing
+    private boolean onAccounts = true;
+    private volatile boolean busyAccounts; // creating or removing a Linux user
+    private volatile boolean cardsFetching;
+    private final Map<Integer, Usage.Result> usageCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<Integer, TextView> cardName = new HashMap<>(), cardMeta = new HashMap<>();
+    private final Map<Integer, LinearLayout> cardBars = new HashMap<>();
+    private final Map<Integer, ImageView> cardPic = new HashMap<>();
+    private ImageView homePic;
+    private volatile boolean picsFetching;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -134,11 +169,15 @@ public class MainActivity extends Activity implements CodexService.Listener {
     // ------------------------------------------------------------ welcome screen
 
     private void showWelcome() {
+        ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(BG);
+        sv.setFillViewport(true);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER);
         root.setBackgroundColor(BG);
         root.setPadding(dp(32), dp(32), dp(32), dp(32));
+        sv.addView(root);
 
         TextView logo = text("◎", 56, FG);
         logo.setGravity(Gravity.CENTER);
@@ -148,12 +187,13 @@ public class MainActivity extends Activity implements CodexService.Listener {
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
         title.setPadding(0, dp(8), 0, dp(6));
-        title.setOnLongClickListener(v -> { startActivity(new Intent(this, TerminalActivity.class)); return true; });
+        title.setOnLongClickListener(v -> { openTerminal(); return true; });
         root.addView(title);
 
         TextView sub = text("Codex, running on your phone.", 15, DIM);
         sub.setGravity(Gravity.CENTER);
         root.addView(sub);
+        subtitle = sub;
 
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER);
@@ -179,10 +219,14 @@ public class MainActivity extends Activity implements CodexService.Listener {
         notifyBox.addView(enable);
         root.addView(notifyBox);
 
+        accountsBox = new LinearLayout(this);
+        accountsBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(accountsBox, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         signIn = pill("Sign in with ChatGPT", Color.WHITE, Color.BLACK);
         signIn.setEnabled(false);
         signIn.setAlpha(0.35f);
-        signIn.setOnClickListener(v -> startLogin());
+        signIn.setOnClickListener(v -> { if (LoginService.isRunning()) LoginService.cancel(this); else startLogin(null); });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         root.addView(signIn, lp);
 
@@ -191,30 +235,282 @@ public class MainActivity extends Activity implements CodexService.Listener {
         version.setPadding(0, dp(28), 0, 0);
         root.addView(version);
 
-        setContentView(root);
+        welcomeRoot = sv;
+        setContentView(sv);
     }
 
+    /** Called on a background thread once Linux + Codex are ready: migrate, tidy, then show accounts. */
     private void setReady() {
+        Linux.chooseProot(this);
+        reconcileProfiles();
         ui.post(() -> {
-            if (Linux.authFile(this).exists()) {
-                setStatus("Signed in ✓", false);
-                showChat();
-                return;
-            }
-            setStatus("Ready", false);
             ready = true;
-            updateSignInGate();
+            List<Profile> ps = Profile.load(this);
+            int signedIn = 0;
+            for (Profile p : ps) if (p.signedIn(this)) signedIn++;
+            setStatus(ps.isEmpty() ? "Ready" : signedIn + (signedIn == 1 ? " account" : " accounts"), false);
+            showAccounts();
+            if (loginStarted || prefs.getInt("loginN", 0) != 0) checkSignedIn();
         });
+    }
+
+    /**
+     * Blocking, as root. (1) First run of the accounts version: the old /root login moves into codex1.
+     * (2) Any /home/codex<N> holding a login but no profile is adopted. (3) A sign-in that died with the
+     * app is cleaned up. auth.json is only ever checked for existence and moved, never read.
+     */
+    private void reconcileProfiles() {
+        if (Profile.load(this).isEmpty() && Linux.rootAuthFile(this).exists()) {
+            setStatus("Moving your account to its own Linux user…", true);
+            String out = runCapture(Profile.migrateScript());
+            Profile p1 = new Profile(1, "", 0);
+            if (out.contains("MC_OK") && p1.signedIn(this)) {
+                Profile.own(this, p1, true);
+                Profile.add(this, 1);
+                if (prefs.getBoolean("hasSession", false)) prefs.edit().putBoolean("hasSession_1", true).remove("hasSession").apply();
+            }
+        }
+        for (int n : Profile.homeNumbers(this)) {
+            if (Profile.find(this, n) != null || !new Profile(n, "", 0).signedIn(this)) continue;
+            if (runCapture(Profile.createScript(n)).contains("MC_OK")) Profile.add(this, n);
+        }
+        for (Profile p : Profile.load(this)) Profile.own(this, p, false); // homes from before USERLAND
+        int n = prefs.getInt("loginN", 0);
+        if (n != 0 && !LoginService.isRunning()) {
+            Profile p = Profile.find(this, n);
+            if (p == null || !p.signedIn(this)) {
+                if (prefs.getBoolean("loginCreated", false)) {
+                    runCapture(Profile.removeScript(n));
+                    Profile.forget(this, n);
+                    Profile.remove(this, n);
+                }
+                prefs.edit().remove("loginN").remove("loginCreated").apply();
+            }
+        }
     }
 
     /** Sign in stays disabled until notifications are allowed (the foreground service needs its notification). */
     private void updateSignInGate() {
-        if (signIn == null || chatStarted) return;
+        if (signIn == null) return;
         boolean ok = LoginService.notificationsEnabled(this);
         notifyBox.setVisibility(ok || !ready ? View.GONE : View.VISIBLE);
-        boolean enabled = ready && ok && !LoginService.isRunning();
+        boolean none = Profile.load(this).isEmpty();
+        if (LoginService.isRunning()) {
+            signIn.setText("Cancel sign-in");
+            signIn.setTextColor(FG);
+            signIn.setBackground(round(Color.rgb(48, 48, 48), dp(28)));
+            signIn.setEnabled(true);
+            signIn.setAlpha(1f);
+            return;
+        }
+        signIn.setText(none ? "Sign in with ChatGPT" : "+ Add account");
+        signIn.setTextColor(none ? Color.BLACK : FG);
+        signIn.setBackground(round(none ? Color.WHITE : Color.rgb(48, 48, 48), dp(28)));
+        boolean enabled = ready && ok && !busyAccounts;
         signIn.setEnabled(enabled);
         signIn.setAlpha(enabled ? 1f : 0.35f);
+    }
+
+    // ------------------------------------------------------------ accounts screen
+
+    private void showAccounts() {
+        onAccounts = true;
+        onHome = false;
+        if (welcomeRoot != null) setContentView(welcomeRoot);
+        renderAccounts();
+    }
+
+    private void renderAccounts() {
+        if (accountsBox == null) return;
+        accountsBox.removeAllViews();
+        cardName.clear();
+        cardMeta.clear();
+        cardBars.clear();
+        cardPic.clear();
+        List<Profile> ps = Profile.load(this);
+        if (subtitle != null) subtitle.setText(ps.isEmpty() ? "Codex, running on your phone." : "Your accounts");
+        for (Profile p : ps) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.bottomMargin = dp(12);
+            accountsBox.addView(card(p), lp);
+            Usage.Result r = usageCache.get(p.n);
+            if (r != null) fillCard(p, r);
+        }
+        if (!ps.isEmpty()) {
+            View gap = new View(this);
+            accountsBox.addView(gap, new LinearLayout.LayoutParams(1, dp(8)));
+        }
+        updateSignInGate();
+        fetchCards(ps);
+        fetchPics(ps);
+    }
+
+    // ------------------------------------------------------------ account pictures
+
+    /** Initials right away; the photo replaces them when (and if) it arrives. */
+    private void showPic(ImageView v, Profile p, int px) {
+        Avatar.Info i = Avatar.cached(p.n);
+        String email = i != null && i.email != null ? i.email : p.label;
+        v.setImageBitmap(Avatar.initials(email, i == null ? null : i.userId, p.displayLabel(), px));
+        if (i == null || i.imageUrl == null) return;
+        new Thread(() -> {
+            Bitmap b = Avatar.photo(this, p.n, i.imageUrl);
+            if (b != null) {
+                Bitmap round = Avatar.circle(b, px);
+                ui.post(() -> v.setImageBitmap(round));
+            }
+        }, "avatar").start();
+    }
+
+    /** Off the UI thread and separate from the usage bars: accountSession/list can take up to 30 s. */
+    private void fetchPics(List<Profile> ps) {
+        if (picsFetching) return;
+        picsFetching = true;
+        new Thread(() -> {
+            for (Profile p : ps) {
+                if (!p.signedIn(this)) continue;
+                Avatar.Info before = Avatar.cached(p.n);
+                Avatar.Info i = Avatar.fetchInfo(this, p);
+                if (i == before) continue;
+                ui.post(() -> {
+                    ImageView v = cardPic.get(p.n);
+                    if (v != null && onAccounts) showPic(v, p, dp(40));
+                    if (homePic != null && cur != null && cur.n == p.n) showPic(homePic, p, dp(36));
+                });
+            }
+            picsFetching = false;
+        }, "pics").start();
+    }
+
+    private View card(Profile p) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackground(round(BUBBLE_AI, dp(18)));
+        c.setPadding(dp(18), dp(14), dp(18), dp(14));
+        LinearLayout head = new LinearLayout(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView pic = new ImageView(this);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        plp.rightMargin = dp(12);
+        head.addView(pic, plp);
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        head.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        c.addView(head);
+        TextView name = text(p.displayLabel(), 16, FG);
+        name.setTypeface(Typeface.DEFAULT_BOLD);
+        name.setSingleLine(true);
+        texts.addView(name);
+        boolean in = p.signedIn(this);
+        TextView meta = text(in ? "Checking…" : "Signed out · tap to sign in", 13, DIM);
+        meta.setPadding(0, dp(2), 0, 0);
+        texts.addView(meta);
+        cardPic.put(p.n, pic);
+        showPic(pic, p, dp(40));
+        LinearLayout bars = new LinearLayout(this);
+        bars.setOrientation(LinearLayout.VERTICAL);
+        c.addView(bars);
+        cardName.put(p.n, name);
+        cardMeta.put(p.n, meta);
+        cardBars.put(p.n, bars);
+        c.setOnClickListener(v -> openProfile(p));
+        c.setOnLongClickListener(v -> { confirmRemove(p); return true; });
+        return c;
+    }
+
+    private void fillCard(Profile p, Usage.Result r) {
+        TextView name = cardName.get(p.n), meta = cardMeta.get(p.n);
+        LinearLayout bars = cardBars.get(p.n);
+        if (name == null) return;
+        if (r.email != null) name.setText(r.email); // shown on device only
+        StringBuilder m = new StringBuilder();
+        if (r.plan != null) m.append(cap(r.plan)).append(" plan");
+        if (r.primary == null && r.secondary == null && r.error != null) m.append(m.length() > 0 ? " · " : "").append("limits unavailable");
+        meta.setText(m.length() == 0 ? p.user() : m.toString());
+        bars.removeAllViews();
+        miniBar(bars, r.primary, "5h");
+        miniBar(bars, r.secondary, "Week");
+    }
+
+    private void miniBar(LinearLayout box, Usage.Window w, String label) {
+        if (w == null) return;
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(8), 0, 0);
+        TextView l = text(label, 12, DIM);
+        row.addView(l, new LinearLayout.LayoutParams(dp(44), ViewGroup.LayoutParams.WRAP_CONTENT));
+        ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(100);
+        bar.setProgress(Math.max(0, Math.min(100, w.usedPercent)));
+        bar.setProgressTintList(ColorStateList.valueOf(barColor(w.usedPercent)));
+        bar.setProgressBackgroundTintList(ColorStateList.valueOf(Color.rgb(60, 60, 64)));
+        row.addView(bar, new LinearLayout.LayoutParams(0, dp(5), 1f));
+        TextView pct = text(w.usedPercent + "%", 12, DIM);
+        pct.setGravity(Gravity.END);
+        row.addView(pct, new LinearLayout.LayoutParams(dp(44), ViewGroup.LayoutParams.WRAP_CONTENT));
+        box.addView(row);
+    }
+
+    private static int barColor(int used) {
+        return used >= 90 ? Color.rgb(239, 83, 80) : used >= 70 ? Color.rgb(255, 183, 77) : Color.rgb(102, 187, 106);
+    }
+
+    /** Lazily reads each signed-in account's plan + limits, one at a time, each as its own Linux user. */
+    private void fetchCards(List<Profile> ps) {
+        if (cardsFetching) return;
+        cardsFetching = true;
+        new Thread(() -> {
+            for (Profile p : ps) {
+                if (!p.signedIn(this)) continue;
+                Usage.Result old = usageCache.get(p.n);
+                if (old != null && System.currentTimeMillis() - old.fetchedAt < 60000) continue;
+                Usage.Result r = Usage.fetch(this, p);
+                remember(p, r);
+                ui.post(() -> { if (onAccounts) fillCard(p, r); });
+            }
+            cardsFetching = false;
+        }, "cards").start();
+    }
+
+    private void remember(Profile p, Usage.Result r) {
+        usageCache.put(p.n, r);
+        if (r.email != null) Profile.setLabel(this, p.n, r.email);
+    }
+
+    private void confirmRemove(Profile p) {
+        if (busyAccounts || LoginService.profileN() == p.n) return;
+        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("Sign out & remove?")
+                .setMessage(p.displayLabel() + "\n\nSigns out and deletes the Linux user " + p.user() + " with everything in its home.")
+                .setPositiveButton("Remove", (d, w) -> removeProfile(p))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void removeProfile(Profile p) {
+        busyAccounts = true;
+        updateSignInGate();
+        setStatus("Removing " + p.user() + "…", true);
+        new Thread(() -> {
+            if (p.signedIn(this)) runCaptureAs(p, "timeout 20 /usr/local/bin/codex logout >/dev/null 2>&1; true");
+            String out = runCapture(Profile.removeScript(p.n));
+            boolean gone = out.contains("MC_OK");
+            if (gone) { Profile.forget(this, p.n); Avatar.forget(this, p.n); Profile.remove(this, p.n); }
+            usageCache.remove(p.n);
+            prefs.edit().remove("hasSession_" + p.n).apply();
+            ui.post(() -> {
+                busyAccounts = false;
+                if (cur != null && cur.n == p.n) { cur = null; Linux.current = null; homeRoot = null; chatStarted = false; }
+                setStatus(gone ? "Removed" : "Couldn't remove " + p.user(), false);
+                renderAccounts();
+            });
+        }).start();
+    }
+
+    private void openTerminal() {
+        Intent i = new Intent(this, TerminalActivity.class);
+        if (cur != null && !onAccounts) i.putExtra(TerminalActivity.EXTRA_PROFILE, cur.n); // else root
+        startActivity(i);
     }
 
     private void openNotificationSettings() {
@@ -237,6 +533,7 @@ public class MainActivity extends Activity implements CodexService.Listener {
             version.setText(cached);
             new Thread(() -> {
                 try { Bootstrap.prepareRuntime(this); } catch (IOException ignored) {}
+                ensurePackage();
                 setReady();
                 runCapture("/usr/local/bin/codex --version >/dev/null 2>&1"); // warm the page cache
             }).start();
@@ -265,11 +562,21 @@ public class MainActivity extends Activity implements CodexService.Listener {
             if (v != null && v.toLowerCase().contains("codex")) {
                 prefs.edit().putString("codexVersion", v).apply();
                 ui.post(() -> version.setText(v));
+                ensurePackage();
                 setReady();
             } else {
                 fail("Codex install failed:\n" + tail(out, 400));
             }
         }).start();
+    }
+
+    /** Installs the complete Codex package once (also for existing installs). Failure only affects the Full engine. */
+    private void ensurePackage() {
+        if (new File(Linux.rootfs(this), TmuxEngine.PKG_DIR.substring(1) + "/codex-package.json").exists()) return;
+        setStatus("Updating Codex…", true);
+        String out = runCapture(PKG_SCRIPT + " 2>&1 | tail -3");
+        if (!out.contains("MC_PKG_OK")) prefs.edit().putString("pkgError", tail(out.trim(), 200)).apply();
+        else prefs.edit().remove("pkgError").apply();
     }
 
     private void fail(String msg) {
@@ -280,11 +587,14 @@ public class MainActivity extends Activity implements CodexService.Listener {
         });
     }
 
-    /** Runs a script in proot and returns stripped combined output (blocking). */
-    private String runCapture(String script) {
+    /** Runs a script in proot as root and returns stripped combined output (blocking). Setup/user management only. */
+    private String runCapture(String script) { return runCaptureAs(null, script); }
+
+    /** Runs a script in proot as the profile's Linux user (root when null); stripped combined output (blocking). */
+    private String runCaptureAs(Profile profile, String script) {
         StringBuilder sb = new StringBuilder();
         try {
-            Process p = Linux.sh(this, script).start();
+            Process p = Linux.shAs(this, profile, script).start();
             p.getOutputStream().close();
             try (InputStream in = p.getInputStream()) {
                 byte[] buf = new byte[8192];
@@ -315,37 +625,99 @@ public class MainActivity extends Activity implements CodexService.Listener {
         @Override public void onDone(int exit, String error) { ui.post(() -> finishLogin(exit, error)); }
     };
 
-    private void startLogin() {
-        signIn.setEnabled(false);
-        signIn.setAlpha(0.35f);
-        urlOpened = false;
-        loginStarted = true;
+    /** Sign in a new account (existing == null: create the next Linux user first) or re-sign an existing one. */
+    private void startLogin(Profile existing) {
+        if (busyAccounts || LoginService.isRunning()) return;
+        busyAccounts = true;
+        updateSignInGate();
         version.setText("");
-        setStatus("Opening sign-in…", true);
-        LoginService.listener = loginListener;
-        Intent svc = new Intent(this, LoginService.class);
-        if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc); else startService(svc);
+        setStatus(existing == null ? "Creating a Linux user…" : "Opening sign-in…", true);
+        new Thread(() -> {
+            Profile p = existing;
+            boolean created = false;
+            if (p == null) {
+                int n = Profile.nextN(this);
+                String out = runCapture(Profile.createScript(n));
+                if (!out.contains("MC_OK")) {
+                    runCapture(Profile.removeScript(n));
+                    Profile.forget(this, n);
+                    ui.post(() -> {
+                        busyAccounts = false;
+                        setStatus("Couldn't create a Linux user", false);
+                        version.setText(tail(out.trim(), 300));
+                        updateSignInGate();
+                    });
+                    return;
+                }
+                p = Profile.add(this, n);
+                Profile.own(this, p, true);
+                created = true;
+            }
+            prefs.edit().putInt("loginN", p.n).putBoolean("loginCreated", created).apply();
+            final Profile fp = p;
+            ui.post(() -> {
+                urlOpened = false;
+                loginStarted = true;
+                setStatus("Opening sign-in…", true);
+                LoginService.listener = loginListener;
+                Intent svc = new Intent(this, LoginService.class).putExtra(LoginService.EXTRA_PROFILE, fp.n);
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc); else startService(svc);
+                busyAccounts = false;
+                ui.postDelayed(this::updateSignInGate, 300);
+            });
+        }).start();
+    }
+
+    private Profile loginProfile() {
+        int n = prefs.getInt("loginN", 0);
+        return n == 0 ? null : Profile.find(this, n);
     }
 
     private void finishLogin(int exit, String error) {
-        if (exit == 0 && Linux.authFile(this).exists()) {
-            // Back to the front of our task: this closes the Custom Tab above us. onNewIntent moves to chat.
-            startActivity(LoginService.returnIntent(this));
+        int n = prefs.getInt("loginN", 0);
+        if (n == 0) { updateSignInGate(); return; } // already handled (e.g. by onResume)
+        Profile p = loginProfile();
+        if (p != null && p.signedIn(this)) {
+            if (exit == 0) {
+                // Back to the front of our task: this closes the Custom Tab above us. onNewIntent opens the account.
+                startActivity(LoginService.returnIntent(this));
+                return;
+            }
+            checkSignedIn();
             return;
         }
-        if (checkSignedIn()) return;
+        abandonLogin(n, error);
+    }
+
+    /** Sign-in failed or was cancelled: a user we just created is deleted again (deluser --remove-home). */
+    private void abandonLogin(int n, String error) {
+        boolean created = prefs.getBoolean("loginCreated", false);
+        prefs.edit().remove("loginN").remove("loginCreated").apply();
+        loginStarted = false;
         setStatus("Sign-in didn't finish. Please try again.", false);
         version.setText(error == null ? "" : error);
+        if (!created) { updateSignInGate(); return; }
+        busyAccounts = true;
         updateSignInGate();
+        new Thread(() -> {
+            runCapture(Profile.removeScript(n));
+            Profile.forget(this, n);
+            Profile.remove(this, n);
+            ui.post(() -> { busyAccounts = false; renderAccounts(); });
+        }).start();
     }
 
     /** Existence check only; auth.json is never read. */
     private boolean checkSignedIn() {
-        if (chatStarted) return true;
-        if (!Linux.authFile(this).exists()) return false;
+        Profile p = loginProfile();
+        if (p == null || !p.signedIn(this)) return false;
+        prefs.edit().remove("loginN").remove("loginCreated").apply();
+        loginStarted = false;
+        ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).cancel(2);
         setStatus("Signed in ✓", false);
         version.setText("");
-        ui.postDelayed(this::showChat, 700);
+        renderAccounts();
+        ui.postDelayed(() -> openProfile(p), 700);
         return true;
     }
 
@@ -357,6 +729,7 @@ public class MainActivity extends Activity implements CodexService.Listener {
         ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).cancel(2);
         updateSignInGate();
         if (chatStarted && onHome) { refreshUsage(); renderSessions(); } // auto-refresh when returning to home
+        else if (onAccounts && ready) renderAccounts();
     }
 
     @Override
@@ -404,19 +777,21 @@ public class MainActivity extends Activity implements CodexService.Listener {
 
     // ------------------------------------------------------------ chat
 
-    /** Signed in: build the (kept) chat view and land on the home screen. */
-    private void showChat() {
-        if (chatStarted) return;
+    /** Opens an account: its home (usage) + its chat, all run as that account's Linux user. */
+    private void openProfile(Profile p) {
+        if (busyAccounts) return;
+        if (!p.signedIn(this)) { startLogin(p); return; }
+        onAccounts = false;
+        boolean changedAccount = cur == null || cur.n != p.n;
+        cur = p;
+        Linux.current = p; // every engine launch for new conversations runs as this account's Linux user
+        if (changedAccount) homeRoot = null;
         chatStarted = true;
-        ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).cancel(2); // "Tap to return" no longer needed
         CodexService.ensureStarted(this);
-        CodexService.listeners.add(this);
+        if (!CodexService.listeners.contains(this)) CodexService.listeners.add(this);
+        CodexService s = CodexService.get();
+        if (s != null && changedAccount) s.onProfileChanged();
         showHome();
-    }
-
-    @Override
-    public void onChanged(String threadId) {
-        if (threadId == null && onHome) ui.post(this::renderSessions);
     }
 
     // ------------------------------------------------------------ home
@@ -431,9 +806,19 @@ public class MainActivity extends Activity implements CodexService.Listener {
         if (s != null) s.refreshPast();
     }
 
+    @Override
+    public void onChanged(String threadId) {
+        if (threadId == null && onHome) ui.post(this::renderSessions);
+    }
+
     private void openThread(String id) {
-        CodexService s = CodexService.get();
         startActivity(new Intent(this, ChatActivity.class).putExtra(ChatActivity.EXTRA_THREAD, id));
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (!onAccounts && welcomeRoot != null) { showAccounts(); return; }
+        super.onBackPressed();
     }
 
     private View buildHome() {
@@ -445,18 +830,28 @@ public class MainActivity extends Activity implements CodexService.Listener {
         root.setPadding(dp(24), dp(28), dp(24), dp(24));
         sv.addView(root);
 
-        LinearLayout titleRow = new LinearLayout(this);
-        titleRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = text("Mobile Codex", 26, FG);
+        LinearLayout top = new LinearLayout(this);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView back = text("‹", 30, FG);
+        back.setPadding(0, 0, dp(14), dp(4));
+        back.setOnClickListener(v -> showAccounts());
+        top.addView(back);
+        homePic = new ImageView(this);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        hlp.rightMargin = dp(12);
+        top.addView(homePic, hlp);
+        showPic(homePic, cur, dp(36));
+        TextView title = text(cur.displayLabel(), 22, FG);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setOnLongClickListener(v -> { startActivity(new Intent(this, TerminalActivity.class)); return true; });
-        titleRow.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        title.setSingleLine(true);
+        title.setOnLongClickListener(v -> { openTerminal(); return true; });
+        top.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView gear = text("⚙", 24, DIM);
         gear.setPadding(dp(12), 0, dp(4), 0);
         gear.setOnClickListener(v -> showSettings());
-        titleRow.addView(gear);
-        root.addView(titleRow);
-        homeAccount = text("", 14, DIM);
+        top.addView(gear);
+        root.addView(top);
+        homeAccount = text(cur.user() + (Linux.enforcing() ? " · private home" : ""), 14, DIM);
         homeAccount.setPadding(0, dp(4), 0, dp(20));
         root.addView(homeAccount);
 
@@ -494,6 +889,13 @@ public class MainActivity extends Activity implements CodexService.Listener {
         TextView st = text("Conversations", 16, FG);
         st.setTypeface(Typeface.DEFAULT_BOLD);
         sh.addView(st, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        engineChip = text("", 13, FG);
+        engineChip.setBackground(round(Color.rgb(48, 48, 48), dp(14)));
+        engineChip.setPadding(dp(10), dp(6), dp(10), dp(6));
+        engineChip.setOnClickListener(v -> pickEngine(null));
+        LinearLayout.LayoutParams ecl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ecl.rightMargin = dp(8);
+        sh.addView(engineChip, ecl);
         Button nw = pill("+ New", Color.WHITE, Color.BLACK);
         nw.setTextSize(13);
         nw.setPadding(dp(14), dp(6), dp(14), dp(6));
@@ -520,12 +922,42 @@ public class MainActivity extends Activity implements CodexService.Listener {
         return sv;
     }
 
-    // ------------------------------------------------------------ conversations
+    private TextView engineChip;
+
+    // ------------------------------------------------------------ conversations (per account, per-conversation engine)
+
+    private static final String[] ENGINE_LABELS = {
+            "Simple\nThe Codex app itself (bare binary, --no-daemon) in tmux, driven by this app's chat.",
+            "Full Package\nThe complete official Codex package in tmux (its own background server allowed).",
+            "Exec\nOne codex exec process per message; replies appear step by step.",
+            "App Server\nOne long-lived codex app-server: live token streaming, compact, fork, approvals."};
+
+    private void updateEngineChip() {
+        if (engineChip != null) engineChip.setText(CodexService.engineTag(Prefs.engine(this)) + " ▾");
+    }
+
+    /** Engine picker; then = null just changes the default for "+ New". */
+    private void pickEngine(Runnable then) {
+        String cur = Prefs.engine(this);
+        int sel = 0;
+        for (int i = 0; i < CodexService.ENGINES.length; i++) if (CodexService.ENGINES[i].equals(cur)) sel = i;
+        new AlertDialog.Builder(this)
+                .setTitle(then == null ? "Engine for new conversations" : "Start with engine")
+                .setSingleChoiceItems(ENGINE_LABELS, sel, (d, w) -> {
+                    Prefs.setEngine(this, CodexService.ENGINES[w]);
+                    d.dismiss();
+                    updateEngineChip();
+                    renderSessions();
+                    if (then != null) then.run();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
 
     private void newConversation() {
         CodexService s = CodexService.get();
         if (s == null) { CodexService.ensureStarted(this); Toast.makeText(this, "Starting Codex…", Toast.LENGTH_SHORT).show(); return; }
-        s.newThread((id, err) -> {
+        s.newThread(Prefs.engine(this), (id, err) -> {
             if (id != null) openThread(id);
             else Toast.makeText(this, "Couldn't start: " + err, Toast.LENGTH_LONG).show();
         });
@@ -533,29 +965,36 @@ public class MainActivity extends Activity implements CodexService.Listener {
 
     private void renderSessions() {
         if (sessionsBox == null) return;
+        updateEngineChip();
         sessionsBox.removeAllViews();
         CodexService s = CodexService.get();
         if (s == null) { engineLine.setText("Starting…"); return; }
-        String eng = s.app() ? "App Server" : s.tui() ? "Simple (Codex TUI)" : "Exec";
-        String line = s.fellBack ? "App Server unavailable, using Exec" : "Engine: " + eng;
-        if (s.tui() && s.tmux.installing()) line = "Installing tmux…";
-        else if (s.tui() && s.tmux.setupError != null) line = "Simple engine: " + s.tmux.setupError;
+        String def = Prefs.engine(this);
+        String line = "New conversations: " + CodexService.engineTag(def);
+        if (CodexService.isTui(def)) {
+            TmuxEngine t = s.tmuxFor(CodexService.curN(), "full".equals(def));
+            if (t.installing()) line = "Installing tmux…";
+            else if (t.setupError != null) line = CodexService.engineTag(def) + ": " + t.setupError;
+        }
+        if ("full".equals(def) && prefs.getString("pkgError", null) != null) line = "Full Package install failed: " + prefs.getString("pkgError", "");
+        if ("appserver".equals(def) && s.fellBack) line = "App Server unavailable, new chats use Exec";
         engineLine.setText(line);
         updateHomeStatic();
-        if (s.convs.isEmpty()) {
+        java.util.List<CodexService.Conv> open = s.visibleConvs();
+        if (open.isEmpty()) {
             TextView none = text("No open conversations. Tap + New.", 14, DIM);
             none.setPadding(0, dp(10), 0, dp(4));
             sessionsBox.addView(none);
         }
-        java.util.List<CodexService.Conv> open = new java.util.ArrayList<>(s.convs.values());
         java.util.Collections.sort(open, (a, b) -> Long.compare(b.lastActivity, a.lastActivity));
         java.util.Set<String> openIds = new java.util.HashSet<>();
         for (CodexService.Conv c : open) {
             openIds.add(c.id);
             if (c.sessionId != null) openIds.add(c.sessionId);
-            String meta = s.tui() ? (c.preview.isEmpty() ? Ui.ago(c.lastActivity) : c.preview)
+            String detail = CodexService.isTui(c.engine) ? (c.preview.isEmpty() ? Ui.ago(c.lastActivity) : c.preview)
                     : (c.model == null ? "default model" : c.model) + (c.effort == null ? "" : " · " + c.effort) + " · " + Ui.ago(c.lastActivity);
-            sessionsBox.addView(sessionRow(Ui.glyph(c.state), Ui.glyphColor(c.state), c.title, meta, null,
+            sessionsBox.addView(sessionRow(Ui.glyph(c.state), Ui.glyphColor(c.state), c.title,
+                    CodexService.engineTag(c.engine) + " · " + detail, null,
                     v -> openThread(c.id),
                     v -> { confirmClose(c); return true; }));
         }
@@ -569,10 +1008,11 @@ public class MainActivity extends Activity implements CodexService.Listener {
                 if (openIds.contains(id) || n++ >= 15) continue;
                 String title = t.optString("name", "");
                 if (title.isEmpty() || "null".equals(title)) title = t.optString("preview", "Conversation");
+                String eng = Prefs.sessionEngine(this, id, Prefs.engine(this));
                 long upd = Ui.toMillis(t.optLong("updatedAt", 0));
-                String meta = (t.isNull("model") ? "" : t.optString("model", "")) + (upd > 0 ? (t.isNull("model") ? "" : " · ") + Ui.ago(upd) : "");
+                String meta = CodexService.engineTag(eng) + (upd > 0 ? " · " + Ui.ago(upd) : "");
                 sessionsBox.addView(sessionRow("○", DIM, CodexService.oneLine(title), meta, "Resume",
-                        v -> s.resume(id, (tid, err) -> {
+                        v -> s.resume(id, eng, (tid, err) -> {
                             if (tid != null) openThread(tid);
                             else Toast.makeText(this, "Couldn't resume: " + err, Toast.LENGTH_LONG).show();
                         }), null));
@@ -594,7 +1034,12 @@ public class MainActivity extends Activity implements CodexService.Listener {
         t.setSingleLine(true);
         t.setEllipsize(android.text.TextUtils.TruncateAt.END);
         col.addView(t);
-        if (meta != null && !meta.isEmpty()) col.addView(text(meta, 12, DIM));
+        if (meta != null && !meta.isEmpty()) {
+            TextView m = text(meta, 12, DIM);
+            m.setMaxLines(2);
+            m.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            col.addView(m);
+        }
         row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         if (action != null) {
             TextView a = text(action, 13, FG);
@@ -609,7 +1054,7 @@ public class MainActivity extends Activity implements CodexService.Listener {
     }
 
     private void confirmClose(CodexService.Conv c) {
-        new android.app.AlertDialog.Builder(this)
+        new AlertDialog.Builder(this)
                 .setTitle(c.title)
                 .setItems(new String[]{"Open", "Close" + ("running".equals(c.state) ? " (stops it)" : ""), "Archive"}, (d, w) -> {
                     CodexService s = CodexService.get();
@@ -620,27 +1065,10 @@ public class MainActivity extends Activity implements CodexService.Listener {
                 }).show();
     }
 
-    private void showSettings() {
-        String cur = Prefs.engine(this);
-        String[] labels = {
-                "Simple (default)\nThe real Codex app (TUI) running in tmux in the background; you see and type into it live.",
-                "Exec\nOne codex exec process per message; native chat view, replies appear step by step.",
-                "App Server\nOne long-lived codex app-server: native chat with live token streaming, compact, fork, approvals."};
-        String[] values = {"simple", "exec", "appserver"};
-        int sel = "appserver".equals(cur) ? 2 : "exec".equals(cur) ? 1 : 0;
-        new android.app.AlertDialog.Builder(this)
-                .setTitle("Engine")
-                .setSingleChoiceItems(labels, sel, (d, w) -> {
-                    String e = values[w];
-                    Prefs.setEngine(this, e);
-                    CodexService s = CodexService.get();
-                    if (s != null) s.setEngine(e);
-                    d.dismiss();
-                    renderSessions();
-                })
-                .setNegativeButton("Close", null)
-                .show();
-    }
+    /** Settings: only the default engine for new conversations (switching never stops running ones). */
+    private void showSettings() { pickEngine(null); }
+
+
 
     private void updateHomeStatic() {
         if (homeVersion == null) return;
@@ -648,21 +1076,27 @@ public class MainActivity extends Activity implements CodexService.Listener {
         homeVersion.setText(v);
         long total = 0;
         CodexService s = CodexService.get();
-        if (s != null) for (CodexService.Conv c : s.convs.values()) total += c.tokensTotal;
+        if (s != null) for (CodexService.Conv c : s.visibleConvs()) total += c.tokensTotal;
         homeTokens.setText(total == 0 ? "" : "Tokens in open conversations: " + fmt(total));
     }
 
     private static String fmt(long n) { return String.format(java.util.Locale.US, "%,d", n); }
 
     private void refreshUsage() {
-        if (fetching || homeRoot == null) return;
+        if (fetching || homeRoot == null || cur == null) return;
         fetching = true;
         refresh.setEnabled(false);
         refresh.setText("…");
         homeUpdated.setText("Checking limits…");
         new Thread(() -> {
-            Usage.Result r = Usage.fetch(this);
-            ui.post(() -> { fetching = false; showUsage(r); });
+            Profile p = cur;
+            Usage.Result r = Usage.fetch(this, p);
+            remember(p, r);
+            ui.post(() -> {
+                fetching = false;
+                if (p == cur) showUsage(r);
+                else if (onHome) refreshUsage(); // the account changed while this was in flight
+            });
         }).start();
     }
 
@@ -700,8 +1134,7 @@ public class MainActivity extends Activity implements CodexService.Listener {
         ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         bar.setMax(100);
         bar.setProgress(Math.max(0, Math.min(100, w.usedPercent)));
-        int c = w.usedPercent >= 90 ? Color.rgb(239, 83, 80) : w.usedPercent >= 70 ? Color.rgb(255, 183, 77) : Color.rgb(102, 187, 106);
-        bar.setProgressTintList(ColorStateList.valueOf(c));
+        bar.setProgressTintList(ColorStateList.valueOf(barColor(w.usedPercent)));
         bar.setProgressBackgroundTintList(ColorStateList.valueOf(Color.rgb(60, 60, 64)));
         limitsBox.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8)));
         if (w.resetsAt > 0) {
