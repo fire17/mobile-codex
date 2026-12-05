@@ -34,10 +34,10 @@ final class Linux {
     static boolean enforcing() { return enforcing && strict; }
 
     /**
-     * "Strict account isolation (experimental)", default OFF. OFF = every process runs as root (-0) in the
-     * known-good Termux proot; accounts stay separate by HOME/CODEX_HOME only. ON = USERLAND proot + -i uid:gid.
+     * Strict account isolation, default ON (owner decision): each account runs as its own Linux user
+     * (USERLAND proot + -i uid:gid). OFF is a hidden emergency fallback: root in the Termux proot, homes separate.
      */
-    static volatile boolean strict;
+    static volatile boolean strict = true;
 
     static void loadStrict(Context c) { strict = Prefs.strictIsolation(c); }
 

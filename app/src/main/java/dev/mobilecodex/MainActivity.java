@@ -1082,8 +1082,7 @@ public class MainActivity extends Activity implements CodexService.Listener, Sta
     private void showSettings() {
         String[] items = {
                 "Default engine for new conversations: " + CodexService.engineTag(Prefs.engine(this)),
-                "Strict account isolation (experimental): " + (Linux.strict ? "ON" : "OFF")
-                        + "\nON runs each account as its own Linux user; OFF runs as root with separate homes (more compatible).",
+                "Account isolation: " + (Linux.strict ? "ON (each account is its own Linux user)" : "OFF (emergency fallback: root)"),
                 "Run diagnostics"};
         new AlertDialog.Builder(this).setTitle("Settings").setItems(items, (d, w) -> {
             if (w == 0) pickEngine(null);

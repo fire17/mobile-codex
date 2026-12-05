@@ -25,7 +25,7 @@ final class Prefs {
     }
 
     static boolean strictIsolation(Context c) {
-        return c.getSharedPreferences("mc", Context.MODE_PRIVATE).getBoolean("strictIsolation", false);
+        return c.getSharedPreferences("mc", Context.MODE_PRIVATE).getBoolean("strictIsolation", true);
     }
 
     static void setStrictIsolation(Context c, boolean on) {

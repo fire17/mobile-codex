@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# CI reproduction of the app's strict-isolation runtime on a linux-arm64 runner:
+#   same termux/proot source (v5.1.107.104, -DUSERLAND), same Alpine 3.25 aarch64 minirootfs,
+#   same codex-aarch64-unknown-linux-musl, the app's user-creation + ownership-stamping, and the app's
+#   proot argv/env (-i uid:gid, --link2symlink, binds, HOME/CODEX_HOME/TMPDIR, umask 077).
+# Runs the self-test and `codex exec` as codex1 under strace, prints every EPERM/EACCES and asserts:
+#   A1: codex1 writes its transcript (a rollout file appears under its CODEX_HOME/sessions) with no EPERM on it
+#   A2: codex1 gets EACCES/EPERM when reading /home/codex2
+set -uo pipefail
+
+OUT="${OUT:-$PWD/repro-out}"
+mkdir -p "$OUT"
+WORK="$(mktemp -d)"
+cd "$WORK"
+
+PROOT_VERSION=5.1.107.104
+PROOT_SHA256=7d4886c519b743afcdb30a0b796038c7bf58ecd3447e9edb517062ba3ca15de8
+ROOTFS_URL=https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.0-aarch64.tar.gz
+ROOTFS_SHA256=d5b86450b26f7c28fd3a9384615e5b7054d1fb16addcabd8444478598dfb7672
+CODEX_URL=https://github.com/openai/codex/releases/latest/download/codex-aarch64-unknown-linux-musl.tar.gz
+
+echo "::group::build proot (USERLAND, glibc)"
+sudo apt-get install -y -qq libtalloc-dev strace python3 >/dev/null
+curl -fsSL --retry 3 -o proot.zip "https://github.com/termux/proot/archive/v$PROOT_VERSION.zip"
+echo "$PROOT_SHA256  proot.zip" | sha256sum -c -
+unzip -q proot.zip
+SRC="$WORK/proot-$PROOT_VERSION/src"
+sed -i '1i #include <string.h>' "$SRC/extension/ashmem_memfd/ashmem_memfd.c"
+CPPFLAGS="-DUSERLAND -DARG_MAX=131072" make -C "$SRC" -j"$(nproc)" HAS_LOADER_32BIT= proot loader/loader >/dev/null
+PROOT="$SRC/proot"
+export PROOT_LOADER="$SRC/loader/loader"
+export PROOT_TMP_DIR="$WORK/ptmp"; mkdir -p "$PROOT_TMP_DIR"
+"$PROOT" --version | head -2
+echo "::endgroup::"
+
+echo "::group::rootfs + codex (as the app installs them)"
+curl -fsSL --retry 3 -o rootfs.tgz "$ROOTFS_URL"
+echo "$ROOTFS_SHA256  rootfs.tgz" | sha256sum -c -
+ROOT="$WORK/rootfs"; mkdir -p "$ROOT"
+tar xzf rootfs.tgz -C "$ROOT" 2>/dev/null || true
+printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$ROOT/etc/resolv.conf"
+printf '127.0.0.1 localhost\n::1 localhost\n' > "$ROOT/etc/hosts"
+mkdir -p "$ROOT/tmp" "$ROOT/usr/local/bin" && chmod 1777 "$ROOT/tmp"
+curl -fsSL --retry 3 -o codex.tgz "$CODEX_URL"
+tar xzf codex.tgz -C "$WORK" && mv "$WORK/codex-aarch64-unknown-linux-musl" "$ROOT/usr/local/bin/codex"
+chmod 755 "$ROOT/usr/local/bin/codex"
+echo "::endgroup::"
+
+# The app's proot argv (Linux.prootArgs): as root (null profile) or as codex<N>
+pr() { # pr <n|root> <script...>
+  local who="$1"; shift
+  local args=("$PROOT" --kill-on-exit --link2symlink)
+  local env=()
+  if [ "$who" = root ]; then
+    args+=(-0); env=(HOME=/root USER=root LOGNAME=root)
+  else
+    local id=$((10000 + who)) h=/home/codex$who
+    args+=(-i "$id:$id"); env=(HOME=$h USER=codex$who LOGNAME=codex$who CODEX_HOME=$h/.codex TMPDIR=$h/.tmp)
+  fi
+  args+=(-L --sysvipc -r "$ROOT" -b /dev -b /proc -b /sys -b /proc/self/fd:/dev/fd -b "$ROOT/tmp:/dev/shm"
+         -w "$( [ "$who" = root ] && echo /root || echo /home/codex$who/work )"
+         /usr/bin/env -i "${env[@]}" TERM=dumb LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin NO_COLOR=1)
+  if [ "$who" = root ]; then args+=(/bin/sh -c "$*"); else args+=(/bin/sh -c "umask 077; $*"); fi
+  "${args[@]}"
+}
+
+# Profile.createScript (ensureUser + finishUser), as root
+create_user() { local n=$1
+  pr root "set -e; U=codex$n; H=/home/codex$n; ID=$((10000 + n)); chmod 1777 /tmp; chmod 755 /usr/local/bin/codex; mkdir -p /home; \
+    if ! id -u \$U >/dev/null 2>&1; then grep -q \"^\$U:\" /etc/group || addgroup -g \$ID \$U; adduser -D -h \$H -s /bin/sh -u \$ID -G \$U \$U; fi; \
+    mkdir -p \$H/.codex \$H/work \$H/.tmp; C=\$H/.codex/config.toml; \
+    if ! grep -qs '^sandbox_mode' \$C; then { echo 'sandbox_mode = \"danger-full-access\"'; cat \$C 2>/dev/null || true; } > \$C.new; mv \$C.new \$C; fi; \
+    chown -R \$ID:\$ID \$H || true; chmod 700 \$H || true; echo MC_OK \$(id -u \$U):\$(id -g \$U)"
+}
+
+# Profile.own(): host-side meta files (same format: "<octal mode>\n<uid>\n<gid>\n")
+stamp() { local n=$1 id=$((10000 + n)) home="$ROOT/home/codex$n"
+  write_meta() { printf '%o\n%d\n%d\n' "$3" "$4" "$4" > "$1/.proot-meta-file.$2"; }
+  mkdir -p "$home/.tmp"
+  write_meta "$ROOT" home 0755 0
+  write_meta "$ROOT/home" "codex$n" 0700 "$id"
+  find "$home" -mindepth 1 ! -name '.proot-meta-file.*' | while read -r f; do
+    d="$(dirname "$f")"; b="$(basename "$f")"
+    if [ -L "$f" ]; then m=0777; elif [ -d "$f" ]; then m=0700; elif [ -x "$f" ]; then m=0700; else m=0600; fi
+    write_meta "$d" "$b" "$m" "$id"
+  done
+}
+
+echo "::group::create codex1 + codex2 (app scripts)"
+create_user 1 | tail -1; stamp 1
+create_user 2 | tail -1; stamp 2
+echo "secret" > "$ROOT/home/codex2/.codex/auth.json"; printf '600\n10002\n10002\n' > "$ROOT/home/codex2/.codex/.proot-meta-file.auth.json"
+echo "::endgroup::"
+
+SELFTEST='H="${CODEX_HOME:-$HOME/.codex}"; mkdir -p "$H"; cd "$H" || exit 0; D=mc-selftest; rm -rf $D;
+t() { o=$(sh -c "$2" 2>&1); r=$?; if [ $r = 0 ]; then echo "ok    $1"; else echo "FAIL  $1: $(echo "$o" | head -1)"; fi; };
+t "mkdir sessions/x" "mkdir -p $D/sessions/x"; t "touch file" "touch $D/a"; t "append" "echo x >> $D/a";
+t "rename (mv)" "mv $D/a $D/b"; t "hard link" "ln $D/b $D/hl"; t "symlink" "ln -s b $D/sl"; t "flock" "flock $D/b true";
+t "chmod 600" "chmod 600 $D/b"; t "chmod 700 dir" "chmod 700 $D/sessions"; t "utime" "touch -m $D/b";
+t "real sessions dir" "mkdir -p sessions/2026/12/05 && touch sessions/2026/12/05/probe && rm -f sessions/2026/12/05/probe";
+t "tmp/arg0 dir 0700" "mkdir -p tmp/arg0-linux && chmod 700 tmp/arg0-linux";
+rm -rf $D; echo; echo "id: $(id)"; echo "umask: $(umask)"'
+
+echo "::group::(a) self-test as codex1"
+pr 1 "$SELFTEST" 2>&1 | tee "$OUT/selftest.txt"
+echo "::endgroup::"
+
+echo "::group::(b)+(c) codex exec as codex1 under strace"
+cat >> "$ROOT/home/codex1/.codex/config.toml" <<'EOF'
+
+[features]
+code_mode_host = false
+EOF
+strace -f -qq -o "$OUT/strace.txt" -e trace=file,desc,ipc,%process -e signal=none \
+  bash -c "$(declare -f pr); ROOT='$ROOT' PROOT='$PROOT' pr 1 'cd \$HOME/work && timeout 60 /usr/local/bin/codex exec --skip-git-repo-check -s danger-full-access \"say hi\" < /dev/null'" \
+  > "$OUT/codex-exec.txt" 2>&1
+echo "exit: $?"; tail -40 "$OUT/codex-exec.txt"
+echo "::endgroup::"
+
+echo "::group::EPERM / EACCES lines (strace)"
+grep -E "EPERM|EACCES" "$OUT/strace.txt" | grep -v ENOENT | sed -E 's/^[0-9]+ +//' | sort | uniq -c | sort -rn | head -80 | tee "$OUT/eperm.txt"
+echo "::endgroup::"
+
+echo "::group::assertions"
+ROLLOUTS=$(find "$ROOT/home/codex1/.codex/sessions" -name 'rollout-*.jsonl' 2>/dev/null | wc -l)
+SAVE_ERR=$(grep -c "Failed to save the conversation transcript\|Operation not permitted" "$OUT/codex-exec.txt" || true)
+echo "rollout files for codex1: $ROLLOUTS"
+echo "transcript/EPERM errors in codex output: $SAVE_ERR"
+A1=fail; [ "$ROLLOUTS" -ge 1 ] && [ "$SAVE_ERR" = 0 ] && A1=pass
+X=$(pr 1 'cat /home/codex2/.codex/auth.json 2>&1; ls /home/codex2 2>&1; echo rc=$?')
+echo "codex1 reading /home/codex2: $X"
+A2=fail; echo "$X" | grep -q "secret" || { echo "$X" | grep -qiE "denied|not permitted" && A2=pass; }
+echo "A1 (codex1 writes its transcript, no EPERM): $A1"
+echo "A2 (codex1 cannot read /home/codex2): $A2"
+echo "A1=$A1 A2=$A2" > "$OUT/assertions.txt"
+echo "::endgroup::"
+[ "$A1" = pass ] && [ "$A2" = pass ]

@@ -75,3 +75,19 @@ jobs:
           echo "publishing to release tag: $TAG"
           gh release create "$TAG" mobile-codex.apk --prerelease --target "$GITHUB_SHA" --title "$TITLE" --notes "Rolling build of ${GITHUB_SHA}" \
             || gh release upload "$TAG" mobile-codex.apk --clobber
+
+  userland-repro:
+    # Reproduces the app's strict-isolation runtime (USERLAND proot, codex as codex1) on arm64 and
+    # asserts: codex1 writes its transcript without EPERM, and codex1 cannot read /home/codex2.
+    # Separate job: never blocks the APK.
+    runs-on: ubuntu-24.04-arm
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reproduce
+        run: OUT="$PWD/repro-out" bash scripts/repro-userland.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: userland-repro
+          path: repro-out
