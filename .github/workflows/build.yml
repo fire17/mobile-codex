@@ -21,16 +21,20 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Cache debug keystore (stable signature across builds)
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: mc-debug-keystore-v1
+      - name: Restore fixed signing key
+        env:
+          MC_KEYSTORE_B64: ${{ secrets.MC_KEYSTORE_B64 }}
+        run: |
+          test -n "$MC_KEYSTORE_B64" || { echo "missing MC_KEYSTORE_B64 secret"; exit 1; }
+          echo "$MC_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/mc.p12"
+          echo "MC_KS_PATH=$RUNNER_TEMP/mc.p12" >> "$GITHUB_ENV"
 
       - name: Fetch proot from Termux packages
         run: bash scripts/fetch-proot.sh
 
       - name: Build release APK
+        env:
+          MC_KS_PASS: ${{ secrets.MC_KEYSTORE_PASS }}
         run: ./gradlew --no-daemon assembleRelease
 
       - name: Collect APK
@@ -39,6 +43,8 @@ jobs:
           ls -l mobile-codex.apk
           stat -c 'size=%s bytes' mobile-codex.apk
           sha256sum mobile-codex.apk
+          "$ANDROID_HOME"/build-tools/$(ls "$ANDROID_HOME"/build-tools | sort -V | tail -1)/apksigner verify --print-certs mobile-codex.apk | grep -i 'SHA-256'
+          "$ANDROID_HOME"/build-tools/$(ls "$ANDROID_HOME"/build-tools | sort -V | tail -1)/aapt2 dump badging mobile-codex.apk | head -1
 
       - uses: actions/upload-artifact@v4
         with:

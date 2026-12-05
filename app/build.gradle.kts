@@ -9,9 +9,25 @@ android {
         minSdk = 24
         // Deliberate: targetSdk >= 29 forbids exec of app-data files, which proot needs.
         targetSdk = 28
-        versionCode = 1
-        versionName = "0.1.0"
+        // Every CI build gets a higher versionCode so it installs as an update.
+        val run = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
+        versionCode = 100 + run
+        versionName = "0.$run"
         ndk { abiFilters += "arm64-v8a" }
+    }
+
+    // Fixed release key (from CI secrets) so every build is signed identically.
+    val ksPath = System.getenv("MC_KS_PATH")
+    signingConfigs {
+        if (ksPath != null && file(ksPath).exists()) {
+            create("fixed") {
+                storeFile = file(ksPath)
+                storeType = "pkcs12"
+                storePassword = System.getenv("MC_KS_PASS")
+                keyAlias = "mc"
+                keyPassword = System.getenv("MC_KS_PASS")
+            }
+        }
     }
 
     buildTypes {
@@ -19,7 +35,7 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("fixed") ?: signingConfigs.getByName("debug")
         }
     }
 
