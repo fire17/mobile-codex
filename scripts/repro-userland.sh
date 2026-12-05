@@ -262,6 +262,76 @@ echo "T2 (tail -F as codex1 streams the rollout incl. session_meta and appended 
 echo "T3 (codex2 cannot tail codex1's rollout): $T3"
 echo "::endgroup::"
 
+echo "::group::(h) LIVE STREAM probe: codex app-server --listen unix:// as codex5 + 2 clients (design: live-stream)"
+# fresh account, isolated from the rest; a mock Responses API on the host gives a real streamed turn, no credentials
+create_user 5 | tail -1; stamp 5
+pr root 'apk add --no-cache tmux >/dev/null 2>&1; command -v tmux' || true
+cat > "$WORK/asuser.sh" <<EOS
+#!/usr/bin/env bash
+# asuser.sh <n> <script>: the app's proot argv as codex<n> (same as pr())
+n="\$1"; shift; id=\$((10000 + n)); h=/home/codex\$n
+exec "$PROOT" --kill-on-exit --link2symlink -i "\$id:\$id" -L --sysvipc -r "$ROOT" -b /dev -b /proc -b /sys -b /proc/self/fd:/dev/fd -b "$ROOT/tmp:/dev/shm" \
+  -w "\$h/work" /usr/bin/env -i HOME=\$h USER=codex\$n LOGNAME=codex\$n CODEX_HOME=\$h/.codex TMPDIR=\$h/.tmp TERM=xterm-256color LANG=C.UTF-8 \
+  PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin OPENAI_API_KEY=dummy-key /bin/sh -c "umask 077; \$*"
+EOS
+chmod +x "$WORK/asuser.sh"
+MOCK_PORT=18765
+# the migration this design adds (features.daemon_auto_start=false) + a mock provider for this test account only
+cat >> "$ROOT/home/codex5/.codex/config.toml" <<EOF2
+model = "mock-model"
+model_provider = "mock"
+approval_policy = "never"
+
+[model_providers.mock]
+name = "mock"
+base_url = "http://127.0.0.1:$MOCK_PORT/v1"
+env_key = "OPENAI_API_KEY"
+wire_api = "responses"
+request_max_retries = 0
+stream_max_retries = 0
+
+[features]
+daemon_auto_start = false
+code_mode_host = false
+EOF2
+pr 5 'chmod 600 $HOME/.codex/config.toml'
+echo "--- codex --version / help (listen, remote, proxy)"
+pr 5 '/usr/local/bin/codex --version; /usr/local/bin/codex app-server --help 2>&1 | grep -iE "listen|unix|proxy|stdio" | head -8; /usr/local/bin/codex --help 2>&1 | grep -iE "remote|no-daemon" | head -6; /usr/local/bin/codex app-server proxy --help 2>&1 | head -6'
+# the supervised server (foreground, as the account, like CodexService would run it)
+bash "$WORK/asuser.sh" 5 'exec /usr/local/bin/codex app-server --listen unix://' > "$OUT/app-server-live.txt" 2>&1 &
+APPSRV=$!
+for i in $(seq 1 40); do
+  pr 5 'test -S "$(readlink -f $CODEX_HOME/app-server-control/app-server-control.sock 2>/dev/null)"' 2>/dev/null && break; sleep 0.5; done
+echo "--- socket (as codex5):"
+pr 5 'ls -la $CODEX_HOME/app-server-control/ 2>&1; t=$(readlink -f $CODEX_HOME/app-server-control/app-server-control.sock); echo "target: $t (${#t} chars)"; ls -la "$(dirname "$t")" 2>&1 | head -5'
+echo "--- host view of /tmp (proot translates guest /tmp to $ROOT/tmp):"
+ls -la "$ROOT"/tmp/ | grep -i codex || true
+HOSTSOCK=$(ls -d "$ROOT"/tmp/codex-daemon-*/* 2>/dev/null | grep -v proot-meta | head -1)
+echo "host socket path: $HOSTSOCK (${#HOSTSOCK} chars; sun_path max 107)"
+echo "--- codex2 trying codex5's socket:"
+XS=$(pr 2 't=$(ls -d /tmp/codex-daemon-10005/* 2>/dev/null | head -1); echo "path=$t"; /usr/local/bin/codex app-server proxy --sock "$t" </dev/null 2>&1 | head -2')
+echo "$XS"
+L1=fail; pr 5 'test -S "$(readlink -f $CODEX_HOME/app-server-control/app-server-control.sock)"' && kill -0 $APPSRV 2>/dev/null && L1=pass
+echo "L1 (codex app-server --listen unix:// binds under USERLAND proot as codex5): $L1"
+PROBE=$(timeout 150 python3 "$GITHUB_WORKSPACE/scripts/live-probe.py" "$WORK/asuser.sh" 5 $MOCK_PORT 2>&1)
+echo "$PROBE"
+L2=fail; grep -q '^L2 .*: pass' <<<"$PROBE" && L2=pass
+L3=fail; grep -q '^L3 .*: pass' <<<"$PROBE" && L3=pass
+L5=fail; grep -qiE "denied|not permitted|refused|no such" <<<"$XS" && ! grep -q '"jsonrpc"' <<<"$XS" && L5=pass
+echo "L5 (codex2 cannot connect to codex5's app-server socket): $L5"
+# the real TUI as a client of the same server (tmux, as codex5): it must start and not error out
+pr 5 'tmux -S /tmp/mc-tmux-5.sock -f /dev/null new-session -d -s live -x 120 -y 40 "/usr/local/bin/codex --remote unix:// 2>&1; echo TUI-EXITED rc=\$?; sleep 30"' 2>&1 | head -3
+sleep 12
+PANE=$(pr 5 'tmux -S /tmp/mc-tmux-5.sock capture-pane -p -t live 2>&1 | grep -v "^\s*$" | tail -15')
+echo "--- TUI --remote pane:"; echo "$PANE" | cut -c1-140
+L4=fail; grep -q "TUI-EXITED" <<<"$PANE" || { grep -qiE "codex|›|ask|trust|model" <<<"$PANE" && L4=pass; }
+echo "L4 (codex --remote unix:// TUI starts against the shared server): $L4"
+pr 5 'tmux -S /tmp/mc-tmux-5.sock kill-server 2>/dev/null' || true
+kill $APPSRV 2>/dev/null; wait $APPSRV 2>/dev/null
+echo "--- app-server log tail:"; tail -15 "$OUT/app-server-live.txt" | cut -c1-220
+echo "LIVE: L1=$L1 L2=$L2 L3=$L3 L4=$L4 L5=$L5"
+echo "::endgroup::"
+
 echo "::group::assertions"
 ROLLOUTS=$(find "$ROOT/home/codex3/.codex/sessions" -name 'rollout-*.jsonl' 2>/dev/null | wc -l)
 SAVE_ERR=$(grep -ciE "Failed to save the conversation transcript|Operation not permitted|os error 1\b" "$OUT/codex-exec-fresh.txt" || true)
@@ -279,7 +349,7 @@ echo "codex1 reading /home/codex2: $X"
 A2=fail; echo "$X" | grep -q "secret" || { echo "$X" | grep -qiE "denied|not permitted" && A2=pass; }
 echo "A1 (fresh codex3 writes its transcript, no EPERM): $A1"
 echo "A2 (codex1 cannot read /home/codex2): $A2"
-echo "AR=$AR A0=$A0 A1=$A1 A2=$A2 U1=$U1 U2=$U2 U3=$U3 U4=$U4 T1=$T1 T2=$T2 T3=$T3" > "$OUT/assertions.txt"
+echo "AR=$AR A0=$A0 A1=$A1 A2=$A2 U1=$U1 U2=$U2 U3=$U3 U4=$U4 T1=$T1 T2=$T2 T3=$T3 | live probe (informational): L1=$L1 L2=$L2 L3=$L3 L4=$L4 L5=$L5" > "$OUT/assertions.txt"
 cat "$OUT/assertions.txt"
 echo "::endgroup::"
 [ "$A0" = pass ] && [ "$A1" = pass ] && [ "$A2" = pass ] && [ "$U1" = pass ] && [ "$U2" = pass ] && [ "$U3" = pass ] && [ "$U4" = pass ] \
