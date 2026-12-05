@@ -66,6 +66,20 @@ jobs:
           sed -i 's|deny_syscall(&mut rules, libc::SYS_accept);|#[cfg(not(target_arch = "x86"))]\n            deny_syscall(\&mut rules, libc::SYS_accept);|' "$f"
           grep -n -B1 'libc::SYS_accept)' "$f"
           echo "- P2 linux-sandbox/src/seccomp.rs: cfg-gate SYS_accept off on x86 (absent in libc for i386)" >> "$GITHUB_STEP_SUMMARY"
+          # P4: libc::SYS_* are c_long (= i32 on i386) but the seccomp rule
+          # helpers take i64. Take c_long and widen to i64 inside.
+          python3 - "$f" <<'PY'
+          import sys, pathlib
+          p = pathlib.Path(sys.argv[1]); s = p.read_text()
+          a = "fn deny_syscall(rules: &mut BTreeMap<i64, Vec<SeccompRule>>, nr: i64) {"
+          assert s.count(a) == 1, "deny_syscall signature changed"
+          s = s.replace(a, "fn deny_syscall(rules: &mut BTreeMap<i64, Vec<SeccompRule>>, nr: libc::c_long) {")
+          b = "        nr: i64,\n        syscall_rules: Vec<SeccompRule>,\n    ) {\n"
+          assert s.count(b) == 1, "add_syscall_rules signature changed"
+          s = s.replace(b, "        nr: libc::c_long,\n        syscall_rules: Vec<SeccompRule>,\n    ) {\n        #[allow(clippy::useless_conversion)]\n        let nr = i64::from(nr);\n")
+          p.write_text(s)
+          PY
+          echo "- P4 linux-sandbox/src/seccomp.rs: rule helpers take libc::c_long (i32 on i386), widened to i64" >> "$GITHUB_STEP_SUMMARY"
           # P3: blake3's build.rs compiles AVX-512 C intrinsics on 32-bit x86;
           # zig's clang rejects them ('requires target feature evex512').
           # Feature `pure` = portable Rust only (v86 has no AVX anyway).
