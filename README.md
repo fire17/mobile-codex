@@ -1,7 +1,8 @@
 # Mobile Codex
 
-A tiny Android app (arm64, Android 7+) that runs the OpenAI Codex CLI in a real Alpine Linux userland via proot, inside a built-in terminal.
+A tiny Android app (arm64, Android 7+) that runs the OpenAI Codex CLI in a background Alpine Linux userland (proot), behind a simple native UI.
 
-- First launch downloads and verifies the Alpine minirootfs, then installs the newest Codex release.
-- Login: tap **LOGIN** (runs `codex login --device-auth`). Auth URLs printed in the terminal, or opened via `$BROWSER`/`xdg-open`, open in an in-app browser with a copy-code button and an "Open in browser" fallback.
-- Built only in GitHub Actions; the latest APK is attached to the `latest` release.
+- On launch it sets up Linux and installs the newest Codex automatically, then shows **Sign in with ChatGPT**.
+- Sign-in runs `codex login` in the background and opens the auth page in a browser tab; the OAuth redirect to `localhost:1455` reaches Codex on the device. If that fails it falls back to device-code login.
+- After sign-in, a minimal chat sends each message to `codex exec` (resuming the last session).
+- Long-press the title for a debug terminal. Built only in GitHub Actions; the latest APK is on the `latest` release.
