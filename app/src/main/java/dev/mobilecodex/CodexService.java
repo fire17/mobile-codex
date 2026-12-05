@@ -194,6 +194,8 @@ public class CodexService extends Service implements AppServer.Handler {
         startForeground(3, notification());
         exec = new ExecEngine(this);
         exec.refreshPast();
+        // stage 2/3 state lives in Stages (process-wide); resume background preparation from the service too
+        if (Linux.codexBin(this).exists()) Stages.startBackground(this);
     }
 
     /** Engine of a conversation (null-safe). */
@@ -369,6 +371,11 @@ public class CodexService extends Service implements AppServer.Handler {
     /** New conversation on the given engine for the account shown. Remembers it as the default. */
     void newThread(String engine, IdCallback cb) {
         Prefs.setEngine(this, engine);
+        if (!Stages.readyFor(this, engine)) {
+            Stages.request(this, engine);
+            if (cb != null) cb.done(null, engineTag(engine) + " is still preparing: " + Stages.label(engine));
+            return;
+        }
         int n = curN();
         if (isTui(engine)) { tmuxFor(n, "full".equals(engine)).newThread(cb); return; }
         if ("exec".equals(engine)) { exec.newThread(cb); return; }
@@ -391,6 +398,11 @@ public class CodexService extends Service implements AppServer.Handler {
 
     /** Resume a past session on the given engine (it then keeps that engine). */
     void resume(String threadId, String engine, IdCallback cb) {
+        if (!Stages.readyFor(this, engine)) {
+            Stages.request(this, engine);
+            if (cb != null) cb.done(null, engineTag(engine) + " is still preparing: " + Stages.label(engine));
+            return;
+        }
         Conv open = convs.get(threadId);
         if (open == null) for (Conv c : convs.values()) if (threadId.equals(c.sessionId)) open = c;
         if (open != null && open.loaded && !"appserver".equals(engine)) { if (cb != null) cb.done(open.id, null); return; }

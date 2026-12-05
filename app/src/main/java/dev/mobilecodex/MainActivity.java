@@ -49,7 +49,7 @@ import java.util.regex.Pattern;
  * Native front screen: background Linux + Codex setup, then the Accounts screen. Every account is a
  * real Linux user codex<N> in the shared rootfs (see Profile); its home/usage and chat run as that user.
  */
-public class MainActivity extends Activity implements CodexService.Listener {
+public class MainActivity extends Activity implements CodexService.Listener, Stages.Listener {
     private static final int BG = Color.rgb(13, 13, 13);
     private static final int FG = Color.rgb(236, 236, 236);
     private static final int DIM = Color.rgb(142, 142, 160);
@@ -62,18 +62,6 @@ public class MainActivity extends Activity implements CodexService.Listener {
             + "tar xzf c.tgz; mv -f codex-aarch64-unknown-linux-musl /usr/local/bin/codex; chmod 755 /usr/local/bin/codex; rm -f c.tgz; "
             + "/usr/local/bin/codex --version";
 
-    /**
-     * Full Package engine: the official complete package (codex-package.json + bin/codex, bin/codex-code-mode-host,
-     * bin/codex-exec-server, codex-path/rg, codex-resources/bwrap, ...) in its own dir, world-readable/executable.
-     * Installed next to the bare binary; never touches any account's .codex home.
-     */
-    static final String PKG_SCRIPT =
-            "set -e; D=" + TmuxEngine.PKG_DIR + "; cd /tmp; rm -rf /tmp/mc-pkg; mkdir -p /tmp/mc-pkg; "
-            + "wget -q -O /tmp/mc-pkg.tgz https://github.com/openai/codex/releases/latest/download/codex-package-aarch64-unknown-linux-musl.tar.gz; "
-            + "tar xzf /tmp/mc-pkg.tgz -C /tmp/mc-pkg; rm -f /tmp/mc-pkg.tgz; "
-            + "test -f /tmp/mc-pkg/codex-package.json && test -x /tmp/mc-pkg/bin/codex; "
-            + "rm -rf \"$D\"; mkdir -p \"$(dirname \"$D\")\"; mv /tmp/mc-pkg \"$D\"; chmod -R a+rX \"$D\"; "
-            + "echo MC_PKG_OK";
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private SharedPreferences prefs;
@@ -121,6 +109,7 @@ public class MainActivity extends Activity implements CodexService.Listener {
         getWindow().setNavigationBarColor(BG);
         prefs = getSharedPreferences("mc", MODE_PRIVATE);
         LoginService.ensureChannel(this); // triggers the Android 13+ notification prompt at first launch
+        Stages.listeners.add(this);
         showWelcome();
         setup();
     }
@@ -536,8 +525,8 @@ public class MainActivity extends Activity implements CodexService.Listener {
             version.setText(cached);
             new Thread(() -> {
                 try { Bootstrap.prepareRuntime(this); } catch (IOException ignored) {}
-                ensurePackage();
                 setReady();
+                Stages.startBackground(this); // stage 2 (tmux) now, stage 3 (package) only on unmetered Wi-Fi
                 runCapture("/usr/local/bin/codex --version >/dev/null 2>&1"); // warm the page cache
             }).start();
             return;
@@ -565,21 +554,12 @@ public class MainActivity extends Activity implements CodexService.Listener {
             if (v != null && v.toLowerCase().contains("codex")) {
                 prefs.edit().putString("codexVersion", v).apply();
                 ui.post(() -> version.setText(v));
-                ensurePackage();
                 setReady();
+                Stages.startBackground(this);
             } else {
                 fail("Codex install failed:\n" + tail(out, 400));
             }
         }).start();
-    }
-
-    /** Installs the complete Codex package once (also for existing installs). Failure only affects the Full engine. */
-    private void ensurePackage() {
-        if (new File(Linux.rootfs(this), TmuxEngine.PKG_DIR.substring(1) + "/codex-package.json").exists()) return;
-        setStatus("Updating Codex…", true);
-        String out = runCapture(PKG_SCRIPT + " 2>&1 | tail -3");
-        if (!out.contains("MC_PKG_OK")) prefs.edit().putString("pkgError", tail(out.trim(), 200)).apply();
-        else prefs.edit().remove("pkgError").apply();
     }
 
     private void fail(String msg) {
@@ -810,6 +790,11 @@ public class MainActivity extends Activity implements CodexService.Listener {
     }
 
     @Override
+    public void onStagesChanged() {
+        if (onHome) renderSessions();
+    }
+
+    @Override
     public void onChanged(String threadId) {
         if (threadId == null && onHome) ui.post(this::renderSessions);
     }
@@ -936,28 +921,46 @@ public class MainActivity extends Activity implements CodexService.Listener {
             "App Server\nOne long-lived codex app-server: live token streaming, compact, fork, approvals."};
 
     private void updateEngineChip() {
-        if (engineChip != null) engineChip.setText(CodexService.engineTag(Prefs.engine(this)) + " ▾");
+        if (engineChip == null) return;
+        String e = Prefs.engine(this);
+        String dot = Stages.readyFor(this, e) ? "✓ " : Stages.label(e).startsWith("✗") ? "✗ " : Stages.label(e).startsWith("⬇") ? "⬇️ " : "⏳ ";
+        engineChip.setText(dot + CodexService.engineTag(e) + " ▾");
     }
 
-    /** Engine picker; then = null just changes the default for "+ New". */
+    /** Engine picker with each engine's readiness; picking a not-ready engine starts preparing it. */
     private void pickEngine(Runnable then) {
+        Stages.detect(this);
         String cur = Prefs.engine(this);
         int sel = 0;
-        for (int i = 0; i < CodexService.ENGINES.length; i++) if (CodexService.ENGINES[i].equals(cur)) sel = i;
+        String[] items = new String[CodexService.ENGINES.length];
+        for (int i = 0; i < items.length; i++) {
+            String e = CodexService.ENGINES[i];
+            if (e.equals(cur)) sel = i;
+            items[i] = ENGINE_LABELS[i] + "\n" + Stages.label(e);
+        }
         new AlertDialog.Builder(this)
                 .setTitle(then == null ? "Engine for new conversations" : "Start with engine")
-                .setSingleChoiceItems(ENGINE_LABELS, sel, (d, w) -> {
-                    Prefs.setEngine(this, CodexService.ENGINES[w]);
+                .setSingleChoiceItems(items, sel, (d, w) -> {
+                    String e = CodexService.ENGINES[w];
+                    Prefs.setEngine(this, e);
+                    if (!Stages.readyFor(this, e)) Stages.request(this, e); // tap = download / prepare / retry
                     d.dismiss();
                     updateEngineChip();
                     renderSessions();
-                    if (then != null) then.run();
+                    if (then != null && Stages.readyFor(this, e)) then.run();
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
     }
 
     private void newConversation() {
+        String e = Prefs.engine(this);
+        if (!Stages.readyFor(this, e)) {
+            Stages.request(this, e);
+            Toast.makeText(this, CodexService.engineTag(e) + ": " + Stages.label(e), Toast.LENGTH_LONG).show();
+            renderSessions();
+            return;
+        }
         CodexService s = CodexService.get();
         if (s == null) { CodexService.ensureStarted(this); Toast.makeText(this, "Starting Codex…", Toast.LENGTH_SHORT).show(); return; }
         s.newThread(Prefs.engine(this), (id, err) -> {
@@ -973,15 +976,16 @@ public class MainActivity extends Activity implements CodexService.Listener {
         CodexService s = CodexService.get();
         if (s == null) { engineLine.setText("Starting…"); return; }
         String def = Prefs.engine(this);
-        String line = "New conversations: " + CodexService.engineTag(def);
-        if (CodexService.isTui(def)) {
+        // background work in progress (empty when idle), else a problem with the default engine, else nothing
+        String line = Stages.activity();
+        if (line.isEmpty() && !Stages.readyFor(this, def)) line = CodexService.engineTag(def) + ": " + Stages.label(def);
+        if (line.isEmpty() && CodexService.isTui(def)) {
             TmuxEngine t = s.tmuxFor(CodexService.curN(), "full".equals(def));
-            if (t.installing()) line = "Installing tmux…";
-            else if (t.setupError != null) line = CodexService.engineTag(def) + ": " + t.setupError;
+            if (t.setupError != null) line = CodexService.engineTag(def) + ": " + t.setupError;
         }
-        if ("full".equals(def) && prefs.getString("pkgError", null) != null) line = "Full Package install failed: " + prefs.getString("pkgError", "");
-        if ("appserver".equals(def) && s.fellBack) line = "App Server unavailable, new chats use Exec";
+        if (line.isEmpty() && "appserver".equals(def) && s.fellBack) line = "App Server unavailable, new chats use Exec";
         engineLine.setText(line);
+        engineLine.setVisibility(line.isEmpty() ? View.GONE : View.VISIBLE);
         updateHomeStatic();
         java.util.List<CodexService.Conv> open = s.visibleConvs();
         if (open.isEmpty()) {
@@ -1157,6 +1161,7 @@ public class MainActivity extends Activity implements CodexService.Listener {
     protected void onDestroy() {
         if (LoginService.listener == loginListener) LoginService.listener = null;
         CodexService.listeners.remove(this);
+        Stages.listeners.remove(this);
         super.onDestroy();
     }
 }

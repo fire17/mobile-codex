@@ -86,7 +86,7 @@ final class TmuxEngine {
 
     // ------------------------------------------------------------ server (single flight)
 
-    boolean installing() { return installing; }
+    boolean installing() { return Stages.tmux.state == Stages.State.RUNNING; }
 
     /** Installs tmux if needed and starts the held server once; queued callbacks run on main when ready. */
     void ensure(Runnable then) {
@@ -97,21 +97,10 @@ final class TmuxEngine {
         new Thread(() -> {
             String err = null;
             try {
-                if (full && !new File(Linux.rootfs(svc), PKG_DIR.substring(1) + "/codex-package.json").exists()) {
-                    err = "Full Package isn't installed yet (it installs at app start; reopen the app).";
-                }
-                if (err == null && !new File(Linux.rootfs(svc), "usr/bin/tmux").exists()) {
-                    installing = true;
-                    main.post(svc::changedAll);
-                    // as root, once for all accounts; the binary is world-executable
-                    String out = captureRoot("apk add --no-cache tmux 2>&1 | tail -3; chmod 755 /usr/bin/tmux");
-                    installing = false;
-                    if (!new File(Linux.rootfs(svc), "usr/bin/tmux").exists()) err = "Couldn't install tmux: " + out.trim();
-                }
+                // tmux (stage 2) and the package (stage 3) are installed by Stages, never here
+                if (full && !Stages.pkgInstalled(svc)) err = "Full Package isn't downloaded yet";
+                if (err == null && !Stages.tmuxInstalled(svc)) err = "tmux isn't prepared yet";
                 if (err == null) {
-                    captureRoot("printf '%s\\n' 'set -g exit-empty off' 'set -g status off' 'set -g history-limit 20000' "
-                            + "'set -g default-terminal xterm-256color' 'set -g escape-time 10' 'set -g remain-on-exit on' "
-                            + "'set -g window-size manual' > " + CONF + "; chmod 644 " + CONF + "; chmod 1777 /tmp");
                     if (!alive()) {
                         startHolder();
                         for (int i = 0; i < 60 && !alive(); i++) Thread.sleep(150);
