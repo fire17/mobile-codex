@@ -1,0 +1,223 @@
+name: codex-i686
+
+# Builds the official OpenAI Codex CLI (rust-v0.174.0) for 32-bit x86
+# (i686-unknown-linux-musl), proves it runs inside a linux/386 Alpine
+# container, and publishes it as a release. Independent of the APK build.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/codex-i686.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: codex-i686
+  cancel-in-progress: true
+
+env:
+  CODEX_TAG: rust-v0.174.0
+  TARGET: i686-unknown-linux-musl
+  RELEASE_TAG: codex-i686-v0.174.0
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Check out openai/codex at the release tag
+        uses: actions/checkout@v4
+        with:
+          repository: openai/codex
+          ref: ${{ env.CODEX_TAG }}
+          path: codex
+
+      - name: Rust toolchain (pinned by rust-toolchain.toml) + i686 musl target
+        working-directory: codex/codex-rs
+        run: |
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$ch" --profile minimal --target "$TARGET"
+          rustc -Vv
+
+      - name: i686 source patches (each one recorded in the job summary)
+        working-directory: codex/codex-rs
+        run: |
+          set -e
+          echo "## i686 patches" >> "$GITHUB_STEP_SUMMARY"
+          # P1: core only enables openssl-sys/vendored for x86_64/aarch64 musl.
+          # Without it openssl-sys looks for a system i686 OpenSSL and fails.
+          cat >> core/Cargo.toml <<'EOF'
+
+          [target.i686-unknown-linux-musl.dependencies]
+          openssl-sys = { workspace = true, features = ["vendored"] }
+          EOF
+          echo "- P1 core/Cargo.toml: openssl-sys vendored for i686-unknown-linux-musl" >> "$GITHUB_STEP_SUMMARY"
+          # P2: libc has no SYS_accept on i386 (only accept4), so the seccomp
+          # deny list does not compile. accept4 is still denied.
+          f=linux-sandbox/src/seccomp.rs
+          grep -q 'deny_syscall(&mut rules, libc::SYS_accept);' "$f"
+          sed -i 's|deny_syscall(&mut rules, libc::SYS_accept);|#[cfg(not(target_arch = "x86"))]\n            deny_syscall(\&mut rules, libc::SYS_accept);|' "$f"
+          grep -n -B1 'libc::SYS_accept)' "$f"
+          echo "- P2 linux-sandbox/src/seccomp.rs: cfg-gate SYS_accept off on x86 (absent in libc for i386)" >> "$GITHUB_STEP_SUMMARY"
+          git diff --stat
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Cache cargo registry + dependency builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: codex/codex-rs -> target
+          key: i686-musl-${{ env.CODEX_TAG }}
+          cache-on-failure: true
+
+      - name: Build codex (release, i686 musl)
+        working-directory: codex/codex-rs
+        env:
+          # Same as upstream musl release: avoid aws-lc jitter entropy on musl.
+          AWS_LC_SYS_NO_JITTER_ENTROPY: "1"
+          AWS_LC_SYS_NO_JITTER_ENTROPY_i686_unknown_linux_musl: "1"
+          # Smaller binary + less link memory/time: no debuginfo, strip symbols.
+          CARGO_PROFILE_RELEASE_DEBUG: "false"
+          CARGO_PROFILE_RELEASE_STRIP: "symbols"
+          CARGO_TERM_COLOR: never
+        run: |
+          set -o pipefail
+          export STABLE_GIT_COMMIT="$(git rev-parse HEAD)"
+          start=$(date +%s)
+          cargo zigbuild --release --target "$TARGET" -p codex-cli --bin codex 2>&1 | tee "$RUNNER_TEMP/build.log" || {
+            echo "::group::first errors"; grep -n -A25 -E '^error' "$RUNNER_TEMP/build.log" | head -200; echo "::endgroup::"; exit 1; }
+          end=$(date +%s)
+          echo "BUILD_SECONDS=$((end-start))" >> "$GITHUB_ENV"
+          echo "cargo build seconds: $((end-start))"
+
+      - name: Inspect binary
+        working-directory: codex/codex-rs
+        run: |
+          bin="target/$TARGET/release/codex"
+          file "$bin"
+          ls -l "$bin"
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$bin" "$RUNNER_TEMP/out/codex"
+          {
+            echo "## i686 build"
+            echo "- cargo build: ${BUILD_SECONDS}s"
+            echo "- file: \`$(file -b "$bin")\`"
+            echo "- size: $(stat -c %s "$bin") bytes"
+          } >> "$GITHUB_STEP_SUMMARY"
+          file -b "$bin" | grep -q 'ELF 32-bit LSB.*Intel 80386' || { echo "not an i386 ELF"; exit 1; }
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-i686-unknown-linux-musl
+          path: ${{ runner.temp }}/out/codex
+          if-no-files-found: error
+
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: codex-i686-unknown-linux-musl
+          path: bin
+
+      - name: Write in-container test script
+        run: |
+          cat > bin/smoke.sh <<'EOF'
+          #!/bin/sh
+          set -u
+          apk add --no-cache file time >/dev/null
+          echo "== uname: $(uname -m)  alpine $(cat /etc/alpine-release)"
+          cp /w/codex /usr/local/bin/codex && chmod +x /usr/local/bin/codex
+          echo "== file"; file /usr/local/bin/codex
+          echo "== size"; stat -c %s /usr/local/bin/codex
+          export CODEX_HOME=/tmp/codexhome; mkdir -p "$CODEX_HOME"
+          echo "== codex --version"; codex --version; echo "rc=$?"
+          echo "== codex --help (time -v)"
+          /usr/bin/time -v codex --help > /tmp/help.txt 2> /tmp/help.time; echo "rc=$?"
+          head -30 /tmp/help.txt
+          grep -E 'Maximum resident|Elapsed' /tmp/help.time
+          echo "== codex exec smoke (dummy key, expect auth failure)"
+          DUMMY="dummy-not-a-real-key-$(date +%s)"
+          export OPENAI_API_KEY="$DUMMY" CODEX_API_KEY="$DUMMY"
+          mkdir -p /tmp/work && cd /tmp/work
+          timeout 180 /usr/bin/time -v codex exec --skip-git-repo-check -s read-only "Say hi" > /tmp/exec.out 2> /tmp/exec.err
+          echo "rc=$?"
+          echo "-- stdout"; tail -40 /tmp/exec.out
+          echo "-- stderr (minus time -v)"; grep -v -E '^\s+(Command|User|System|Percent|Elapsed|Average|Maximum|Major|Minor|Voluntary|Involuntary|Swaps|File|Socket|Signals|Page|Exit)' /tmp/exec.err | tail -40
+          grep -E 'Maximum resident|Elapsed|Exit status' /tmp/exec.err
+          if grep -qiE '401|unauthorized|invalid_api_key|incorrect api key|authentication' /tmp/exec.out /tmp/exec.err; then
+            echo "SMOKE: reached OpenAI over TLS and failed at auth (expected)"
+          else
+            echo "SMOKE: no auth-failure marker found"
+          fi
+          EOF
+          chmod +x bin/smoke.sh bin/codex
+
+      - name: Run inside linux/386 Alpine
+        run: |
+          img=alpine:3.25
+          docker pull --platform linux/386 "$img" || { img=alpine:latest; docker pull --platform linux/386 "$img"; }
+          docker run --rm --platform linux/386 -v "$PWD/bin:/w" "$img" /w/smoke.sh 2>&1 | tee smoke.log
+          { echo '## i686 smoke test'; echo '```'; cat smoke.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          grep -q '^codex-cli ' smoke.log || { echo "--version did not run"; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smoke-log
+          path: smoke.log
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: codex-i686-unknown-linux-musl
+          path: bin
+      - uses: actions/download-artifact@v4
+        with:
+          name: smoke-log
+          path: .
+      - name: Package and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          chmod +x bin/codex
+          tar -C bin -czf codex-i686-unknown-linux-musl.tar.gz codex
+          sha256sum codex-i686-unknown-linux-musl.tar.gz > codex-i686-unknown-linux-musl.tar.gz.sha256
+          sha256sum bin/codex | sed 's# bin/# #' >> codex-i686-unknown-linux-musl.tar.gz.sha256
+          cat codex-i686-unknown-linux-musl.tar.gz.sha256
+          {
+            echo "Unofficial build of OpenAI Codex CLI ${CODEX_TAG} for 32-bit x86 (i686-unknown-linux-musl), static."
+            echo
+            echo "Built from the upstream tag with cargo-zigbuild (zig 0.14.0). Smoke test inside linux/386 Alpine:"
+            echo '```'; grep -E '^==|^rc=|codex-cli|Maximum resident|SMOKE|ELF' smoke.log; echo '```'
+            echo "Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          } > notes.md
+          files="codex-i686-unknown-linux-musl.tar.gz codex-i686-unknown-linux-musl.tar.gz.sha256"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" $files --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$RELEASE_TAG" --notes-file notes.md --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$RELEASE_TAG" $files --title "Codex CLI 0.174.0 for i686 (32-bit x86, musl)" \
+              --notes-file notes.md --target "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY"
+          fi
