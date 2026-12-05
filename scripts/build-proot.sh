@@ -11,9 +11,7 @@ PROOT_VERSION=5.1.107.104   # = termux-packages packages/proot/build.sh TERMUX_P
 PROOT_SHA256=7d4886c519b743afcdb30a0b796038c7bf58ecd3447e9edb517062ba3ca15de8   # same file Termux verifies
 NDK_VERSION=27.2.12479018   # NDK r27c
 API=24
-# -include string.h: extension/ashmem_memfd/ashmem_memfd.c uses strcmp/memset without including it, an
-# implicit declaration that NDK r27's clang rejects. Kept an error on purpose (never silence it).
-EXTRA_CPPFLAGS="-DUSERLAND -DARG_MAX=131072 -include string.h"
+EXTRA_CPPFLAGS="-DUSERLAND -DARG_MAX=131072"
 
 REPO=https://packages.termux.dev/apt/termux-main
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -71,6 +69,9 @@ curl -fsSL --retry 3 -o proot.zip "https://github.com/termux/proot/archive/v$PRO
 echo "$PROOT_SHA256  proot.zip" | sha256sum -c -
 unzip -q proot.zip
 SRC="$WORK/proot-$PROOT_VERSION/src"
+# extension/ashmem_memfd/ashmem_memfd.c uses strcmp/memset without <string.h>: an implicit declaration,
+# which NDK r27's clang rejects. Add the include to that file only (the loader is freestanding, so no -include).
+sed -i '1i #include <string.h>' "$SRC/extension/ashmem_memfd/ashmem_memfd.c"
 
 # Makefile appends to CPPFLAGS/CFLAGS/LDFLAGS, so they go in through the environment.
 # HAS_LOADER_32BIT is overridden on the command line: the Alpine rootfs is 64-bit only.
