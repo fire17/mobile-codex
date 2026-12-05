@@ -163,6 +163,33 @@ dmesg 2>/dev/null | grep -iE 'oom|killed process|out of memory' | tail -5`, 1200
     await mark('login');
   }
 
+  if (steps.has('deviceauth') && o.wisp) {
+    // What `codex login --device-auth` prints (0.174.0). Codes are redacted; nothing is ever entered.
+    const t = now(); const D = {};
+    try {
+      await vm.exec('mkdir', ['-p', '/tmp/chd'], { user: 'root' });
+      const pty = await vm.spawn('/mnt/c/codex', ['login', '--device-auth'], { user: 'root', cols: 200, rows: 50, env: { CODEX_HOME: '/tmp/chd' } });
+      const rd = pty.output.getReader(); let text = '';
+      const deadline = now() + 90000;
+      while (now() < deadline) {
+        const r = await Promise.race([rd.read(), new Promise((res) => setTimeout(() => res({ timeout: true }), 5000))]);
+        if (r.timeout) { if (/[A-Z0-9]{4}-[A-Z0-9]{4,5}/.test(text)) break; continue; }
+        if (r.done) break;
+        text += dec.decode(r.value, { stream: true });
+      }
+      const clean = text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+      D.urls = [...new Set(clean.match(/https?:\/\/[^\s"')\x1b]+/g) || [])];
+      D.codeShape = (clean.match(/\b[A-Z0-9]{4}-[A-Z0-9]{4,5}\b/g) || []).map((c) => c.replace(/[A-Z0-9]/g, 'X'));
+      D.output = clean.replace(/\b[A-Z0-9]{4}-[A-Z0-9]{4,5}\b/g, '<CODE>').replace(/(user_code|device_code|code)=[^&\s]+/g, '$1=<redacted>').slice(-1500);
+      D.alive = true;
+      try { pty.kill('KILL'); } catch {}
+      await Promise.race([pty.close(), new Promise((res) => setTimeout(res, 3000))]).catch(() => {});
+    } catch (e) { D.error = String(e && e.message || e); }
+    D.ms = Math.round(now() - t);
+    R.steps.deviceauth = D;
+    log(`[${o.lane}] == deviceauth ${JSON.stringify(D, null, 1)}`);
+  }
+
   R.stats = safeStats(vm);
   R.consoleTail = tail.slice(-2500);
   try { await Promise.race([vm.stop(), new Promise((res) => setTimeout(res, 5000))]); } catch {}

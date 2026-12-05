@@ -12,8 +12,8 @@ for (const m of (mems.length ? mems : ['512']).map(Number)) {
   const R = await runProbe(U, {
     lane: 'node', distro, wisp, memoryMiB: m,
     disks: [{ kind: 'file', path: erofs, readOnly: true }, { kind: 'file', path: ext4, readOnly: true }, { kind: 'file', path: plain, readOnly: true }],
-    steps: full ? undefined : ['version', 'exec'],
-    diag: full,
+    steps: process.env.STEPS ? process.env.STEPS.split(',') : full ? undefined : ['version', 'exec'],
+    diag: process.env.STEPS ? false : full,
   });
   all.push(R);
   fs.writeFileSync('results/node.json', JSON.stringify(all, null, 1));

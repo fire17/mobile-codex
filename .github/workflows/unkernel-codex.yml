@@ -12,6 +12,12 @@ on:
       mems:
         description: memoryMiB values to try (space separated; 512 runs every step)
         default: "512 384 256"
+      steps:
+        description: comma list of probe steps (empty = all); e.g. deviceauth
+        default: ""
+      lanes:
+        description: lanes as JSON list
+        default: '["node","webkit","chromium"]'
   push:
     paths:
       - .github/workflows/unkernel-codex.yml
@@ -38,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [node, webkit, chromium]
+        lane: ${{ fromJSON(github.event.inputs.lanes || '["node","webkit","chromium"]') }}
     name: probe (${{ matrix.lane }})
     defaults:
       run:
@@ -101,6 +107,7 @@ jobs:
         run: |
           flags=""
           node -e "process.exit(typeof WebAssembly.Suspending==='function'?0:1)" || flags="--experimental-wasm-jspi"
+          export STEPS="${{ github.event.inputs.steps }}"
           node $flags probe-node.mjs build/alpine.erofs build/codex.erofs build/codex.ext4 build/codex-zstd.erofs "$WISP" ${{ github.event.inputs.mems || '512 384 256' }} 2>&1 | tee results-node.log
 
       - name: Probe in headless ${{ matrix.lane }}
