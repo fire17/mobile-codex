@@ -37,7 +37,8 @@ SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 NDK="$SDK/ndk/$NDK_VERSION"
 if [ ! -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; then
   echo "installing NDK $NDK_VERSION"
-  yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" >/dev/null
+  # yes gets SIGPIPE once sdkmanager exits; with pipefail that alone would fail the step
+  { yes 2>/dev/null || true; } | "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" >/dev/null
 fi
 TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
