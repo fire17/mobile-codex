@@ -157,6 +157,9 @@ final class TmuxEngine {
     private static String codexCmd(String model, String effort, String resumeArg) {
         StringBuilder sb = new StringBuilder("unset NO_COLOR; cd " + Linux.WORK_DIR + " && exec /usr/local/bin/codex");
         if (resumeArg != null) sb.append(" resume ").append(Linux.quote(resumeArg));
+        // The bare binary's TUI otherwise starts the shared app-server daemon, which needs the complete package
+        // ("this CLI has no complete local package"). --no-daemon is a TuiCli flag, also accepted after `resume`.
+        sb.append(" --no-daemon");
         if (model != null) sb.append(" -m ").append(Linux.quote(model));
         if (effort != null) sb.append(" -c ").append(Linux.quote("model_reasoning_effort=\"" + effort + "\""));
         sb.append(" -s danger-full-access -a never");
