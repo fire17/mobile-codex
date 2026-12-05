@@ -148,7 +148,7 @@ jobs:
             echo "- file: \`$(file -b "$bin")\`"
             echo "- size: $(stat -c %s "$bin") bytes"
           } >> "$GITHUB_STEP_SUMMARY"
-          file -b "$bin" | grep -q 'ELF 32-bit LSB.*Intel 80386' || { echo "not an i386 ELF"; exit 1; }
+          file -b "$bin" | grep -qE 'ELF 32-bit LSB.*Intel (80386|i386)' || { echo "not an i386 ELF"; exit 1; }
 
       - name: Upload binary
         uses: actions/upload-artifact@v4
