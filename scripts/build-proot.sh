@@ -72,6 +72,11 @@ SRC="$WORK/proot-$PROOT_VERSION/src"
 # extension/ashmem_memfd/ashmem_memfd.c uses strcmp/memset without <string.h>: an implicit declaration,
 # which NDK r27's clang rejects. Add the include to that file only (the loader is freestanding, so no -include).
 sed -i '1i #include <string.h>' "$SRC/extension/ashmem_memfd/ashmem_memfd.c"
+# USERLAND bug: write_meta_file() returns -1 when proot cannot create the meta file, which the guest sees as EPERM.
+# That happens whenever the parent directory does not exist yet (mkdir/open of a/b/c with a/b missing), so
+# Rust's create_dir_all (deepest first, recurse only on ENOENT) fails with EPERM. Return the real errno instead.
+perl -0pi -e 's|fp = fopen\(path, "w"\);\n\tif\(!fp\)\n\t\t//Errno is set\n\t\treturn -1;|fp = fopen(path, "w");\n\tif(!fp)\n\t\treturn errno ? -errno : -EACCES;|' "$SRC/extension/fake_id0/helper_functions.c"
+grep -q 'return errno ? -errno : -EACCES;' "$SRC/extension/fake_id0/helper_functions.c"
 
 # Makefile appends to CPPFLAGS/CFLAGS/LDFLAGS, so they go in through the environment.
 # HAS_LOADER_32BIT is overridden on the command line: the Alpine rootfs is 64-bit only.

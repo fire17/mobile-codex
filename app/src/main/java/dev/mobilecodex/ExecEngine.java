@@ -87,6 +87,8 @@ final class ExecEngine {
         a.add("--skip-git-repo-check");
         a.add("-s");
         a.add("danger-full-access");
+        a.add("-c");
+        a.add("approval_policy=\"never\""); // exec rejects approval requests anyway; never ask
         String model = c.nextModel != null ? c.nextModel : null;
         String effort = c.nextEffort != null ? c.nextEffort : null;
         if (model != null) { a.add("-m"); a.add(model); }
@@ -119,6 +121,8 @@ final class ExecEngine {
             StringBuilder tail = new StringBuilder();
             try {
                 Profile who = c.profileN == 0 ? null : Profile.find(svc, c.profileN);
+                String rep = Profile.repair(svc, who, false);
+                if (rep != null) main.post(() -> { c.info("error", rep); svc.changedConv(c.id); });
                 Process p = Linux.codexProcess(svc, who, args.toArray(new String[0])).start(); // as the conversation's account
                 procs.put(c.id, p);
                 p.getOutputStream().close();
@@ -192,7 +196,7 @@ final class ExecEngine {
                 break;
             }
             case "error":
-                c.info("error", ev.optString("message", "Error"));
+                if (!expectedNoise(ev.optString("message"))) c.info("error", ev.optString("message", "Error"));
                 break;
             case "item.started":
             case "item.updated":
@@ -273,6 +277,7 @@ final class ExecEngine {
                 break;
             }
             case "error":
+                if (expectedNoise(j.optString("message"))) return;
                 it = c.item(id, "error");
                 it.text.setLength(0);
                 it.text.append(j.optString("message"));
@@ -283,6 +288,11 @@ final class ExecEngine {
         }
         it.done = done;
         if ("userMessage".equals(it.type) || "agentMessage".equals(it.type)) it.done = true;
+    }
+
+    /** Warnings that are expected from our config (code_mode_host = false) and only confuse the chat. */
+    static boolean expectedNoise(String m) {
+        return m != null && m.contains("Code Mode is unavailable");
     }
 
     /** Past sessions from the rollout files Codex writes under $CODEX_HOME/sessions. */

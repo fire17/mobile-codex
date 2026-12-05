@@ -1100,6 +1100,10 @@ public class MainActivity extends Activity implements CodexService.Listener, Sta
     }
 
     private void runDiagnostics() {
+        Diagnostics.run(this, cur);
+    }
+
+    private void runDiagnosticsOld() {
         Profile p = cur;
         AlertDialog dlg = new AlertDialog.Builder(this).setTitle("Diagnostics").setMessage("Running…").setPositiveButton("Close", null).show();
         new Thread(() -> {

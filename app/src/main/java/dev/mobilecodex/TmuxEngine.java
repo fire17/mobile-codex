@@ -108,6 +108,7 @@ final class TmuxEngine {
             try {
                 // tmux (stage 2) and the package (stage 3) are installed by Stages, never here
                 if (full && !Stages.pkgInstalled(svc)) err = "Full Package isn't downloaded yet";
+                if (err == null) err = Profile.repair(svc, prof, false); // account must own its CODEX_HOME
                 if (err == null && !Stages.tmuxInstalled(svc)) err = "tmux isn't prepared yet";
                 if (err == null) {
                     if (!alive()) {

@@ -239,6 +239,101 @@ final class Profile {
         }
     }
 
+    // ------------------------------------------------------------ ownership repair (by proot itself)
+
+    private static final java.util.Set<Integer> repaired = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    static final java.util.Map<Integer, String> repairError = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * Strict isolation only. Blocking; once per account per app process (force = again, for diagnostics).
+     * 1. host side: drop meta files inside the home that claim uid 0 (left by the root-era login and migration)
+     * 2. as root under the SAME USERLAND proot: move migration leftovers of /root/.codex (codex1), chown -R the home
+     *    to the user, 700 dirs / 600 files in .codex, 700 home: proot writes its own consistent meta files
+     * 3. as the user: create CODEX_HOME/sessions, tmp, log and write+delete a probe file in sessions.
+     * Returns null when the account can write its CODEX_HOME, else a one-line reason.
+     */
+    static String repair(Context c, Profile p, boolean force) {
+        if (p == null || !Linux.strict) return null;
+        if (!force && repaired.contains(p.n)) return repairError.get(p.n);
+        synchronized (Profile.class) {
+            if (!force && repaired.contains(p.n)) return repairError.get(p.n);
+            File home = p.hostHome(c);
+            if (home.isDirectory()) dropRootMeta(home);
+            String rootOut = capture(Linux.sh(c, "H=" + p.home() + "; ID=" + p.uid() + "; [ -d $H ] || exit 0; mkdir -p $H/.codex $H/work $H/.tmp; "
+                    + (p.n == 1 ? "if [ -d /root/.codex ]; then for f in /root/.codex/* /root/.codex/.[!.]*; do [ -e \"$f\" ] || continue; "
+                    + "b=${f##*/}; [ \"$b\" = auth.json ] && continue; [ -e \"$H/.codex/$b\" ] || mv \"$f\" \"$H/.codex/$b\" 2>&1; done; fi; " : "")
+                    + "chown -R $ID:$ID $H 2>&1; chmod 700 $H $H/.codex 2>&1; "
+                    + "find $H/.codex $H/.tmp -type d ! -name '" + META + "*' -exec chmod 700 {} + 2>&1; "
+                    + "find $H/.codex -type f ! -name '" + META + "*' -exec chmod 600 {} + 2>&1; echo MC_ROOT_OK"));
+            String userOut = capture(Linux.shAs(c, p, "H=\"${CODEX_HOME:-$HOME/.codex}\"; "
+                    + "mkdir -p \"$H/sessions\" \"$H/tmp\" \"$H/log\" 2>&1 && touch \"$H/sessions/.mc-probe\" 2>&1 "
+                    + "&& rm -f \"$H/sessions/.mc-probe\" && echo MC_USER_OK"));
+            String err = null;
+            if (!userOut.contains("MC_USER_OK")) {
+                String last = lastLine(userOut.replace("MC_USER_OK", ""));
+                err = "Account files aren't writable for " + p.user() + (last.isEmpty() ? "" : ": " + last);
+            }
+            repaired.add(p.n);
+            if (err == null) repairError.remove(p.n); else repairError.put(p.n, err);
+            if (!rootOut.contains("MC_ROOT_OK") && err != null) err += " (repair: " + lastLine(rootOut) + ")";
+            return err;
+        }
+    }
+
+    /** Deletes meta files under dir whose owner (2nd line) is 0. */
+    private static void dropRootMeta(File dir) {
+        String[] names = dir.list();
+        if (names == null) return;
+        for (String name : names) {
+            File f = new File(dir, name);
+            if (name.startsWith(META)) {
+                try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(f))) {
+                    r.readLine();
+                    String uid = r.readLine();
+                    if (uid != null && "0".equals(uid.trim())) f.delete();
+                } catch (Exception ignored) {}
+                continue;
+            }
+            try {
+                android.system.StructStat st = android.system.Os.lstat(f.getPath());
+                if (android.system.OsConstants.S_ISDIR(st.st_mode)) dropRootMeta(f);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    /** Owner/mode as the USERLAND proot sees it (meta file next to the path). */
+    static String metaOf(File dir, String name) {
+        File m = new File(dir, META + name);
+        if (!m.exists()) return name + ": (no meta: anyone, 755)";
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(m))) {
+            return name + ": mode " + r.readLine() + " uid " + r.readLine() + " gid " + r.readLine();
+        } catch (Exception e) {
+            return name + ": unreadable meta (" + e.getMessage() + ")";
+        }
+    }
+
+    private static String capture(ProcessBuilder pb) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            Process pr = pb.start();
+            pr.getOutputStream().close();
+            try (java.io.InputStream in = pr.getInputStream()) {
+                byte[] b = new byte[8192];
+                int n;
+                while ((n = in.read(b)) > 0 && sb.length() < 20000) sb.append(new String(b, 0, n, StandardCharsets.UTF_8));
+            }
+            pr.waitFor();
+        } catch (Exception e) {
+            sb.append(e.getMessage());
+        }
+        return Linux.stripAnsi(sb.toString());
+    }
+
+    private static String lastLine(String s) {
+        String[] l = s.trim().split("\n");
+        return l.length == 0 ? "" : l[l.length - 1].trim();
+    }
+
     /** Leftovers of a removed account: its home's meta file and the stamp marker. */
     static void forget(Context c, int n) {
         new File(new File(Linux.rootfs(c), "home"), META + "codex" + n).delete();

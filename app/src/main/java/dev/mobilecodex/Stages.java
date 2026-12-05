@@ -139,6 +139,7 @@ final class Stages {
     static void seedConfig(Context c, Profile p) {
         Context app = c.getApplicationContext();
         new Thread(() -> {
+            Profile.repair(app, p, false); // ownership first, so the seed and codex can write CODEX_HOME
             String script = "H=\"${CODEX_HOME:-$HOME/.codex}\"; W=\"$HOME/work\"; mkdir -p \"$H\" \"$W\"; C=\"$H/config.toml\"; touch \"$C\"; "
                     + "grep -qs '^sandbox_mode' \"$C\" || { { echo 'sandbox_mode = \"danger-full-access\"'; cat \"$C\"; } > \"$C.new\" && mv \"$C.new\" \"$C\"; }; "
                     + "grep -qsF \"[projects.\\\"$W\\\"]\" \"$C\" || printf '\\n[projects.\"%s\"]\\ntrust_level = \"trusted\"\\n' \"$W\" >> \"$C\"; "
@@ -153,9 +154,13 @@ final class Stages {
         }, "seed-config").start();
     }
 
-    /** Self-test of the file operations Codex needs, in CODEX_HOME, as the account's user, in the current mode. */
-    static String selfTest(Context c, Profile p) {
-        String script = "H=\"${CODEX_HOME:-$HOME/.codex}\"; mkdir -p \"$H\"; cd \"$H\" || exit 0; D=mc-selftest; rm -rf $D; "
+    static String selfTestScript() {
+        String s = SELFTEST;
+        int cut = s.indexOf("echo '--- codex transcript write probe");
+        return cut > 0 ? s.substring(0, cut) + "echo \"id: $(id)\"; echo \"umask: $(umask)\"" : s;
+    }
+
+    private static final String SELFTEST = "H=\"${CODEX_HOME:-$HOME/.codex}\"; mkdir -p \"$H\"; cd \"$H\" || exit 0; D=mc-selftest; rm -rf $D; "
                 + "t() { o=$(sh -c \"$2\" 2>&1); r=$?; if [ $r = 0 ]; then echo \"ok    $1\"; else echo \"FAIL  $1: $(echo \"$o\" | head -1)\"; fi; }; "
                 + "t 'mkdir sessions/x' \"mkdir -p $D/sessions/x\"; "
                 + "t 'touch file' \"touch $D/a\"; "
@@ -181,7 +186,13 @@ final class Stages {
                 + "n=$(grep -rl 'mc diagnostics probe' \"$H/sessions\" 2>/dev/null | head -5); "
                 + "if [ -n \"$n\" ]; then echo 'ok    transcript written'; rm -f $n; else echo 'FAIL  no transcript written'; fi; "
                 + "echo; echo \"id: $(id)\"; echo \"umask: $(umask)\"; echo \"CODEX_HOME: $H\"; echo \"HOME: $HOME\"";
+
+    /** Self-test of the file operations Codex needs, in CODEX_HOME, as the account's user, in the current mode. */
+    static String selfTest(Context c, Profile p) {
+        String script = SELFTEST;
         StringBuilder sb = new StringBuilder();
+        String rep = Profile.repair(c, p, true);
+        sb.append("ownership repair: ").append(rep == null ? "ok (CODEX_HOME writable)" : rep).append('\n');
         sb.append("proot: ").append(Linux.prootName()).append(Linux.strict ? " (strict isolation ON)" : " (strict isolation OFF, root)").append('\n');
         sb.append("account: ").append(p == null ? "root" : p.user()).append('\n');
         try {
@@ -196,7 +207,41 @@ final class Stages {
         } catch (Exception e) {
             sb.append("could not run: ").append(e.getMessage());
         }
+        // CODEX_HOME as the user and as root, and the owner/mode proot keeps for it
+        sb.append("\n--- ls -la CODEX_HOME as ").append(p == null ? "root" : p.user()).append(" ---\n");
+        sb.append(cap(Linux.shAs(c, p, "ls -la \"${CODEX_HOME:-$HOME/.codex}\" 2>&1 | head -25")));
+        if (p != null) {
+            sb.append("--- ls -la as root ---\n");
+            sb.append(cap(Linux.sh(c, "ls -la " + p.codexHome() + " 2>&1 | head -25; ls -ld " + p.home() + " 2>&1")));
+            File home = p.hostHome(c);
+            sb.append("--- meta (owner/mode proot sees) ---\n");
+            sb.append(Profile.metaOf(home.getParentFile(), p.user())).append('\n');
+            sb.append(Profile.metaOf(home, ".codex")).append('\n');
+            File ch = new File(home, ".codex");
+            for (String n : new String[]{"sessions", "tmp", "log", "config.toml", "auth.json"})
+                if (new File(ch, n).exists() || new File(ch, Profile.META + n).exists()) sb.append(Profile.metaOf(ch, n)).append('\n');
+            File rootCodex = new File(Linux.rootfs(c), "root/.codex");
+            String[] left = rootCodex.list();
+            if (left != null && left.length > 0) sb.append("leftovers in /root/.codex: ").append(String.join(" ", left)).append('\n');
+        }
         return Linux.stripAnsi(sb.toString()).trim();
+    }
+
+    private static String cap(ProcessBuilder pb) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            Process pr = pb.start();
+            pr.getOutputStream().close();
+            try (InputStream in = pr.getInputStream()) {
+                byte[] b = new byte[8192];
+                int n;
+                while ((n = in.read(b)) > 0 && sb.length() < 8000) sb.append(new String(b, 0, n, StandardCharsets.UTF_8));
+            }
+            pr.waitFor();
+        } catch (Exception e) {
+            sb.append(e.getMessage()).append('\n');
+        }
+        return sb.toString();
     }
 
     // ------------------------------------------------------------ stage 2: tmux

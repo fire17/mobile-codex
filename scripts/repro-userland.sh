@@ -26,6 +26,14 @@ echo "$PROOT_SHA256  proot.zip" | sha256sum -c -
 unzip -q proot.zip
 SRC="$WORK/proot-$PROOT_VERSION/src"
 sed -i '1i #include <string.h>' "$SRC/extension/ashmem_memfd/ashmem_memfd.c"
+# unpatched build first (to prove the bug reproduces), then the patched one used for everything else
+cp -r "$SRC" "$WORK/src-unpatched"
+CPPFLAGS="-DUSERLAND -DARG_MAX=131072" make -C "$WORK/src-unpatched" -j"$(nproc)" HAS_LOADER_32BIT= proot loader/loader >/dev/null
+UNPATCHED="$WORK/src-unpatched/proot"
+if [ "${PATCH_META:-1}" = 1 ]; then
+  perl -0pi -e 's|fp = fopen\(path, "w"\);\n\tif\(!fp\)\n\t\t//Errno is set\n\t\treturn -1;|fp = fopen(path, "w");\n\tif(!fp)\n\t\treturn errno ? -errno : -EACCES;|' "$SRC/extension/fake_id0/helper_functions.c"
+  grep -q 'return errno ? -errno : -EACCES;' "$SRC/extension/fake_id0/helper_functions.c" && echo "write_meta_file patch applied"
+fi
 CPPFLAGS="-DUSERLAND -DARG_MAX=131072" make -C "$SRC" -j"$(nproc)" HAS_LOADER_32BIT= proot loader/loader >/dev/null
 PROOT="$SRC/proot"
 export PROOT_LOADER="$SRC/loader/loader"
@@ -149,17 +157,40 @@ grep -E "EPERM|EACCES" "$OUT/strace.txt" | sed -E 's/^[0-9]+ +//' | sort | uniq 
 grep -inE "not permitted|permission denied|failed to save" "$OUT/codex-exec.txt" "$OUT/codex-exec-strace.txt" | head -20
 echo "::endgroup::"
 
+echo "::group::(e0) UNPATCHED proot: fresh account codex4, codex exec (expected to reproduce the device EPERM)"
+create_user 4 | tail -1; stamp 4
+( PROOT="$UNPATCHED"; export PROOT_LOADER="$WORK/src-unpatched/loader/loader"
+  pr 4 'mkdir $HOME/.codex/x/y/z 2>&1; echo "unpatched mkdir without parents rc=$?"'
+  pr 4 'cd $HOME/work && OPENAI_API_KEY=dummy-key timeout 90 /usr/local/bin/codex exec --skip-git-repo-check -s danger-full-access -c approval_policy="never" "say hi unpatched" < /dev/null' > "$OUT/codex-exec-unpatched.txt" 2>&1 )
+grep -iE "not permitted|PATH aliases|failed to save|rollout writer" "$OUT/codex-exec-unpatched.txt" | head -6
+REPRO=$(grep -ciE "Operation not permitted" "$OUT/codex-exec-unpatched.txt" || true)
+echo "unpatched EPERM lines: $REPRO"
+echo "::endgroup::"
+
+echo "::group::(e) device scenario: FRESH account codex3 (no sessions/ or tmp/ yet), deepest-first mkdir + codex"
+create_user 3 | tail -1; stamp 3
+pr 3 'mkdir $HOME/.codex/a/b/c 2>&1; echo "mkdir without parents rc=$?"'
+pr 3 'cd $HOME/work && OPENAI_API_KEY=dummy-key timeout 90 /usr/local/bin/codex exec --skip-git-repo-check -s danger-full-access -c approval_policy="never" "say hi fresh" < /dev/null' > "$OUT/codex-exec-fresh.txt" 2>&1
+grep -iE "not permitted|PATH aliases|failed to save|rollout writer" "$OUT/codex-exec-fresh.txt" | head -8
+echo "::endgroup::"
+
 echo "::group::assertions"
-ROLLOUTS=$(find "$ROOT/home/codex1/.codex/sessions" -name 'rollout-*.jsonl' 2>/dev/null | wc -l)
-SAVE_ERR=$(grep -ciE "Failed to save the conversation transcript|Operation not permitted|os error 1\b" "$OUT/codex-exec.txt" || true)
+ROLLOUTS=$(find "$ROOT/home/codex3/.codex/sessions" -name 'rollout-*.jsonl' 2>/dev/null | wc -l)
+SAVE_ERR=$(grep -ciE "Failed to save the conversation transcript|Operation not permitted|os error 1\b" "$OUT/codex-exec-fresh.txt" || true)
+NOPARENT=$(pr 3 'mkdir $HOME/.codex/x/y/z 2>&1')
+echo "mkdir without parents as codex3: $NOPARENT"
+A0=fail; echo "$NOPARENT" | grep -qi "no such file" && A0=pass
+echo "A0 (missing parent gives ENOENT, not EPERM): $A0"
+AR=fail; [ "${REPRO:-0}" -ge 1 ] && AR=pass
+echo "AR (unpatched proot reproduces the device EPERM): $AR"
 echo "rollout files for codex1: $ROLLOUTS"
 echo "transcript/EPERM errors in codex output: $SAVE_ERR"
 A1=fail; [ "$ROLLOUTS" -ge 1 ] && [ "$SAVE_ERR" = 0 ] && A1=pass
 X=$(pr 1 'cat /home/codex2/.codex/auth.json 2>&1; ls /home/codex2 2>&1; echo rc=$?')
 echo "codex1 reading /home/codex2: $X"
 A2=fail; echo "$X" | grep -q "secret" || { echo "$X" | grep -qiE "denied|not permitted" && A2=pass; }
-echo "A1 (codex1 writes its transcript, no EPERM): $A1"
+echo "A1 (fresh codex3 writes its transcript, no EPERM): $A1"
 echo "A2 (codex1 cannot read /home/codex2): $A2"
-echo "A1=$A1 A2=$A2" > "$OUT/assertions.txt"
+echo "AR=$AR A0=$A0 A1=$A1 A2=$A2" > "$OUT/assertions.txt"
 echo "::endgroup::"
-[ "$A1" = pass ] && [ "$A2" = pass ]
+[ "$A0" = pass ] && [ "$A1" = pass ] && [ "$A2" = pass ]

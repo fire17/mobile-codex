@@ -108,13 +108,26 @@ final class Linux {
 
     /** proot + /usr/bin/env -i with a clean environment, as profile p's user (or root when p is null). */
     static List<String> prootArgs(Context c, Profile p, String term) {
+        return prootArgsMode(c, p, term, strict ? MODE_USER : MODE_TERMUX_ROOT, null);
+    }
+
+    /** Diagnostics: run under a specific proot/identity (the 3-mode probe). */
+    static final int MODE_USER = 0, MODE_USERLAND_ROOT = 1, MODE_TERMUX_ROOT = 2;
+
+    static String loaderFor(int mode) {
+        return mode == MODE_TERMUX_ROOT && termuxLoader != null ? termuxLoader : loader;
+    }
+
+    static List<String> prootArgsMode(Context c, Profile p, String term, int mode, String verbose) {
         initTermux(c);
         String nativeDir = c.getApplicationInfo().nativeLibraryDir;
         String root = rootfs(c).getAbsolutePath();
-        List<String> cmd = new ArrayList<>(Arrays.asList(
-                nativeDir + "/" + prootName(), "--kill-on-exit", "--link2symlink"));
-        // non-strict (default): root in the Termux proot, the path that worked on device up to 0.18
-        if (p == null || !strict) cmd.add("-0");
+        String bin = mode == MODE_TERMUX_ROOT ? termuxOrDefault() : proot;
+        List<String> cmd = new ArrayList<>(Arrays.asList(nativeDir + "/" + bin));
+        if (verbose != null) { cmd.add("-v"); cmd.add(verbose); }
+        // --link2symlink always: Android SELinux denies link(2) for app processes
+        cmd.addAll(Arrays.asList("--kill-on-exit", "--link2symlink"));
+        if (p == null || mode != MODE_USER) cmd.add("-0");
         else { cmd.add("-i"); cmd.add(p.uid() + ":" + p.uid()); }
         cmd.addAll(Arrays.asList("-L", "--sysvipc",
                 "-r", root,
@@ -162,6 +175,15 @@ final class Linux {
     }
 
     /** /bin/sh -c script as profile p's user (root when p is null). */
+    /** /bin/sh -c script under an explicit diagnostics mode (env = the account's, identity per mode). */
+    static ProcessBuilder shMode(Context c, Profile p, int mode, String verbose, String script) {
+        List<String> cmd = prootArgsMode(c, p, "dumb", mode, verbose);
+        cmd.addAll(Arrays.asList("/bin/sh", "-c", PRIVATE + script));
+        ProcessBuilder pb = build(c, cmd);
+        pb.environment().put("PROOT_LOADER", c.getApplicationInfo().nativeLibraryDir + "/" + loaderFor(mode));
+        return pb;
+    }
+
     static ProcessBuilder shAs(Context c, Profile p, String script, String... extraEnv) {
         List<String> cmd = prootArgs(c, p, "dumb");
         cmd.addAll(Arrays.asList(extraEnv));
