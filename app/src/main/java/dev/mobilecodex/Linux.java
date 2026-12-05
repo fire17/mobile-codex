@@ -72,8 +72,37 @@ final class Linux {
     }
 
     /** A shell as the Codex user, in the work dir (used by codex itself and by /diff, /mention). */
-    static ProcessBuilder userShell(Context c, String script) {
-        return sh(c, "mkdir -p " + WORK_DIR + " && cd " + WORK_DIR + " && " + script);
+    static ProcessBuilder userShell(Context c, String script, String... extraEnv) {
+        return sh(c, "mkdir -p " + WORK_DIR + " && cd " + WORK_DIR + " && " + script, extraEnv);
+    }
+
+    /** proot argv (for TerminalSession) running {@code script} as the Codex user with a real TERM. */
+    static String[] userShellArgv(Context c, String script) {
+        java.util.List<String> cmd = sh(c, "mkdir -p " + WORK_DIR + " && cd " + WORK_DIR + " && " + script,
+                "TERM=xterm-256color", "COLORTERM=truecolor").command();
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (String a : cmd) out.add("TERM=dumb".equals(a) || "NO_COLOR=1".equals(a) ? "LANG=C.UTF-8" : a);
+        return out.toArray(new String[0]);
+    }
+
+    static String[] procEnv(Context c) {
+        String files = c.getFilesDir().getAbsolutePath();
+        String nativeDir = c.getApplicationInfo().nativeLibraryDir;
+        return new String[]{
+                "LD_LIBRARY_PATH=" + files + "/lib:" + nativeDir,
+                "PROOT_LOADER=" + nativeDir + "/libproot-loader.so",
+                "PROOT_TMP_DIR=" + files + "/tmp",
+                "TMPDIR=" + files + "/tmp",
+                "HOME=" + files,
+                "TERM=xterm-256color",
+                "LANG=C.UTF-8",
+        };
+    }
+
+    static void writeRootFile(Context c, String rel, String content) throws java.io.IOException {
+        try (java.io.OutputStream o = new java.io.FileOutputStream(new File(rootfs(c), rel))) {
+            o.write(content.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
     }
 
     static String quote(String s) { return "'" + s.replace("'", "'\\''") + "'"; }

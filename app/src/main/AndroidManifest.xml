@@ -46,6 +46,12 @@
             android:exported="false" />
 
         <activity
+            android:name=".TuiActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|uiMode" />
+
+        <activity
             android:name=".ChatActivity"
             android:exported="false"
             android:launchMode="singleTop"

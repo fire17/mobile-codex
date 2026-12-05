@@ -90,6 +90,8 @@ final class Ui {
         return DateUtils.getRelativeTimeSpanString(millis, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS).toString();
     }
 
+    static void toast(Context c, String s) { android.widget.Toast.makeText(c, s, android.widget.Toast.LENGTH_LONG).show(); }
+
     /** Server timestamps may be unix seconds or millis. */
     static long toMillis(long t) { return t > 0 && t < 100000000000L ? t * 1000 : t; }
 }

@@ -432,7 +432,9 @@ public class MainActivity extends Activity implements CodexService.Listener {
     }
 
     private void openThread(String id) {
-        startActivity(new Intent(this, ChatActivity.class).putExtra(ChatActivity.EXTRA_THREAD, id));
+        CodexService s = CodexService.get();
+        if (s != null && s.tui()) startActivity(new Intent(this, TuiActivity.class).putExtra(TuiActivity.EXTRA_THREAD, id));
+        else startActivity(new Intent(this, ChatActivity.class).putExtra(ChatActivity.EXTRA_THREAD, id));
     }
 
     private View buildHome() {
@@ -535,8 +537,11 @@ public class MainActivity extends Activity implements CodexService.Listener {
         sessionsBox.removeAllViews();
         CodexService s = CodexService.get();
         if (s == null) { engineLine.setText("Starting…"); return; }
-        String eng = s.app() ? "App Server" : "Simple";
-        engineLine.setText(s.fellBack ? "App Server unavailable, using Simple" : "Engine: " + eng);
+        String eng = s.app() ? "App Server" : s.tui() ? "Simple (Codex TUI)" : "Exec";
+        String line = s.fellBack ? "App Server unavailable, using Exec" : "Engine: " + eng;
+        if (s.tui() && s.tmux.installing()) line = "Installing tmux…";
+        else if (s.tui() && s.tmux.setupError != null) line = "Simple engine: " + s.tmux.setupError;
+        engineLine.setText(line);
         updateHomeStatic();
         if (s.convs.isEmpty()) {
             TextView none = text("No open conversations. Tap + New.", 14, DIM);
@@ -549,7 +554,8 @@ public class MainActivity extends Activity implements CodexService.Listener {
         for (CodexService.Conv c : open) {
             openIds.add(c.id);
             if (c.sessionId != null) openIds.add(c.sessionId);
-            String meta = (c.model == null ? "default model" : c.model) + (c.effort == null ? "" : " · " + c.effort) + " · " + Ui.ago(c.lastActivity);
+            String meta = s.tui() ? (c.preview.isEmpty() ? Ui.ago(c.lastActivity) : c.preview)
+                    : (c.model == null ? "default model" : c.model) + (c.effort == null ? "" : " · " + c.effort) + " · " + Ui.ago(c.lastActivity);
             sessionsBox.addView(sessionRow(Ui.glyph(c.state), Ui.glyphColor(c.state), c.title, meta, null,
                     v -> openThread(c.id),
                     v -> { confirmClose(c); return true; }));
@@ -618,13 +624,15 @@ public class MainActivity extends Activity implements CodexService.Listener {
     private void showSettings() {
         String cur = Prefs.engine(this);
         String[] labels = {
-                "Simple (default)\nOne codex exec process per message. Most robust; replies appear step by step.",
-                "App Server\nOne long-lived codex app-server: live token streaming, interrupt, compact, fork, approvals."};
-        int sel = "appserver".equals(cur) ? 1 : 0;
+                "Simple (default)\nThe real Codex app (TUI) running in tmux in the background; you see and type into it live.",
+                "Exec\nOne codex exec process per message; native chat view, replies appear step by step.",
+                "App Server\nOne long-lived codex app-server: native chat with live token streaming, compact, fork, approvals."};
+        String[] values = {"simple", "exec", "appserver"};
+        int sel = "appserver".equals(cur) ? 2 : "exec".equals(cur) ? 1 : 0;
         new android.app.AlertDialog.Builder(this)
                 .setTitle("Engine")
                 .setSingleChoiceItems(labels, sel, (d, w) -> {
-                    String e = w == 1 ? "appserver" : "simple";
+                    String e = values[w];
                     Prefs.setEngine(this, e);
                     CodexService s = CodexService.get();
                     if (s != null) s.setEngine(e);
