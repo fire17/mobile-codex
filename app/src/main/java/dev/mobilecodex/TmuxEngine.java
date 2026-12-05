@@ -54,14 +54,12 @@ final class TmuxEngine {
         final java.util.concurrent.ConcurrentLinkedQueue<String> lines = new java.util.concurrent.ConcurrentLinkedQueue<>();
         long lastDiscovery;
         String discoveryNote = "";
-        volatile long offset;       // rollout lines applied so far (a restarted tail resumes after them)
+        final RolloutParser parser = new RolloutParser(); // rollout line -> chat items (JVM unit-tested)
         long since;                 // claim rollouts modified after this (ms)
         boolean ready;              // TUI composer visible
         int restarts;
         String appliedModel, appliedEffort;
         final List<String> pendingSends = new ArrayList<>();
-        final List<String> pendingEcho = new ArrayList<>(); // local user bubbles not yet seen in the rollout
-        final Map<String, String> callItem = new HashMap<>(); // call_id -> item id
         boolean deadReported;
         long firstSendAt;           // watchdog: no rollout claimed within 20 s of the first send
         long lastSendAt;            // watchdog: pane unchanged after a send
@@ -262,7 +260,7 @@ final class TmuxEngine {
         CodexService.Item u = c.item("local-u-" + System.nanoTime(), "userMessage");
         u.text.append(text);
         u.done = true;
-        t.pendingEcho.add(text.trim());
+        t.parser.pendingEcho.add(text.trim());
         c.state = "running";
         c.lastActivity = System.currentTimeMillis();
         if (t.firstSendAt == 0) t.firstSendAt = c.lastActivity;
@@ -590,8 +588,8 @@ final class TmuxEngine {
         if (uuid != null && c.sessionId == null) { c.sessionId = uuid; Prefs.rememberSessionEngine(svc, uuid, c.engine); }
         try {
             // resume from where we were: skip the lines already applied
-            t.lines.clear(); // unapplied lines are re-read from t.offset
-            long skip = t.offset;
+            t.lines.clear(); // unapplied lines are re-read from parser.offset
+            long skip = t.parser.offset;
             Process tp = Linux.userShellAs(svc, prof, "exec tail -n +" + (skip + 1) + " -F " + Linux.quote(t.rolloutPath) + " 2>/dev/null").start();
             tp.getOutputStream().close();
             t.tailProc = tp;
@@ -606,16 +604,19 @@ final class TmuxEngine {
         } catch (Exception ignored) {}
     }
 
-    /** Applies queued rollout lines (main thread). t.offset counts applied lines. */
+    /** Applies queued rollout lines (main thread). parser.offset counts applied lines. */
     private boolean readRollout(CodexService.Conv c, Tail t) {
         boolean changed = false;
         String line;
+        String sid = c.sessionId;
         while ((line = t.lines.poll()) != null) {
-            t.offset++;
+            t.parser.offset++;
             line = line.trim();
             if (!line.startsWith("{")) continue;
-            try { if (applyLine(c, t, new JSONObject(line))) changed = true; } catch (Exception ignored) {}
+            try { if (t.parser.apply(c, new JSONObject(line))) changed = true; } catch (Exception ignored) {}
         }
+        if (t.parser.turnEnded) { t.parser.turnEnded = false; t.stopAt = 0; }
+        if (c.sessionId != null && !c.sessionId.equals(sid)) Prefs.rememberSessionEngine(svc, c.sessionId, c.engine);
         if (changed) c.lastActivity = System.currentTimeMillis();
         return changed;
     }
@@ -623,232 +624,6 @@ final class TmuxEngine {
     private void stopTail(Tail t) {
         Process p = t == null ? null : t.tailProc;
         if (p != null) p.destroy();
-    }
-
-    /** Maps one rollout line ({timestamp, type, payload}) onto the shared conversation model. */
-    private boolean applyLine(CodexService.Conv c, Tail t, JSONObject line) {
-        String type = line.optString("type");
-        JSONObject p = line.optJSONObject("payload");
-        if (p == null) return false;
-        switch (type) {
-            case "session_meta": {
-                JSONObject meta = p.optJSONObject("meta") != null ? p.optJSONObject("meta") : p;
-                String sid = meta.optString("id", null);
-                if (sid != null && !sid.isEmpty()) { c.sessionId = sid; Prefs.rememberSessionEngine(svc, sid, c.engine); }
-                return false;
-            }
-            case "turn_context": {
-                String m = p.optString("model", null);
-                if (m != null && !m.isEmpty()) c.model = m;
-                String eff = p.optString("effort", null);
-                if (eff != null && !eff.isEmpty() && !"null".equals(eff)) c.effort = eff;
-                return true;
-            }
-            case "compacted":
-                c.info("info", "Conversation compacted.");
-                return true;
-            case "event_msg":
-                return applyEvent(c, t, p);
-            case "response_item":
-                return applyResponseItem(c, t, p);
-            default:
-                return false;
-        }
-    }
-
-    private boolean applyEvent(CodexService.Conv c, Tail t, JSONObject p) {
-        String et = p.optString("type");
-        switch (et) {
-            case "task_started":
-            case "turn_started":
-                c.state = "running";
-                if (!p.isNull("model_context_window")) c.contextWindow = p.optLong("model_context_window", c.contextWindow);
-                return true;
-            case "task_complete":
-            case "turn_complete":
-                c.state = "idle";
-                t.stopAt = 0;
-                return true;
-            case "turn_aborted":
-                c.state = "idle";
-                t.stopAt = 0;
-                c.info("info", "Stopped.");
-                return true;
-            case "user_message": {
-                String msg = p.optString("message").trim();
-                if (!t.pendingEcho.isEmpty() && t.pendingEcho.get(0).equals(msg)) { t.pendingEcho.remove(0); return false; }
-                if (msg.isEmpty()) return false;
-                CodexService.Item it = c.item("r-u-" + t.offset + "-" + c.items.size(), "userMessage");
-                it.text.append(msg);
-                it.done = true;
-                if ("New chat".equals(c.title)) c.title = CodexService.oneLine(msg);
-                return true;
-            }
-            case "agent_message": {
-                CodexService.Item it = c.item("r-a-" + t.offset + "-" + c.items.size(), "agentMessage");
-                it.text.append(p.optString("message"));
-                it.done = true;
-                c.preview = CodexService.oneLine(p.optString("message"));
-                return true;
-            }
-            case "agent_reasoning": {
-                CodexService.Item it = c.item("r-r-" + t.offset + "-" + c.items.size(), "reasoning");
-                it.text.append(p.optString("text"));
-                it.done = true;
-                return true;
-            }
-            case "token_count": {
-                JSONObject info = p.optJSONObject("info");
-                if (info != null) {
-                    JSONObject tot = info.optJSONObject("total_token_usage");
-                    if (tot != null) c.tokensTotal = tot.optLong("total_tokens", c.tokensTotal);
-                    if (!info.isNull("model_context_window")) c.contextWindow = info.optLong("model_context_window", c.contextWindow);
-                }
-                return true;
-            }
-            case "patch_apply_end": {
-                String callId = p.optString("call_id");
-                String itemId = t.callItem.get(callId);
-                CodexService.Item it = c.item(itemId != null ? itemId : "r-p-" + callId, "fileChange");
-                it.status = p.optBoolean("success", true) ? "completed" : "failed";
-                it.done = true;
-                return true;
-            }
-            case "entered_review_mode":
-            case "exited_review_mode": {
-                CodexService.Item it = c.item("r-" + et + "-" + c.items.size(), et.startsWith("entered") ? "enteredReviewMode" : "exitedReviewMode");
-                Object rv = p.opt("review_output");
-                it.text.append(rv == null || rv == JSONObject.NULL ? "" : rv.toString());
-                it.done = true;
-                return true;
-            }
-            case "context_compacted":
-                c.info("info", "Conversation compacted.");
-                return true;
-            case "item_completed": {
-                JSONObject item = p.optJSONObject("item");
-                if (item != null && "Plan".equalsIgnoreCase(item.optString("type"))) {
-                    CodexService.Item it = c.item("r-plan-" + c.items.size(), "plan");
-                    it.text.append(item.optString("text"));
-                    it.done = true;
-                    return true;
-                }
-                return false;
-            }
-            default:
-                return false;
-        }
-    }
-
-    private boolean applyResponseItem(CodexService.Conv c, Tail t, JSONObject p) {
-        String rt = p.optString("type");
-        switch (rt) {
-            case "function_call":
-            case "local_shell_call": {
-                String callId = p.optString("call_id", p.optString("id"));
-                String cmd = commandText(p);
-                CodexService.Item it = c.item("r-c-" + callId, "commandExecution");
-                it.title = cmd;
-                it.status = "inProgress";
-                t.callItem.put(callId, it.id);
-                return true;
-            }
-            case "custom_tool_call": {
-                String callId = p.optString("call_id");
-                String name = p.optString("name");
-                String input = p.optString("input");
-                if ("apply_patch".equals(name)) {
-                    CodexService.Item it = c.item("r-c-" + callId, "fileChange");
-                    StringBuilder files = new StringBuilder();
-                    int add = 0, del = 0;
-                    for (String l : input.split("\n")) {
-                        if (l.startsWith("*** Add File: ") || l.startsWith("*** Update File: ") || l.startsWith("*** Delete File: ")) {
-                            if (files.length() > 0) files.append('\n');
-                            files.append(l.substring(4).replace(" File:", ""));
-                        } else if (l.startsWith("+")) add++;
-                        else if (l.startsWith("-")) del++;
-                    }
-                    it.title = files + "  +" + add + " −" + del;
-                    it.text.setLength(0);
-                    it.text.append(input.length() > 6000 ? input.substring(0, 6000) + "\n…" : input);
-                    t.callItem.put(callId, it.id);
-                } else {
-                    CodexService.Item it = c.item("r-c-" + callId, "dynamicToolCall");
-                    it.title = name;
-                    t.callItem.put(callId, it.id);
-                }
-                return true;
-            }
-            case "function_call_output":
-            case "custom_tool_call_output": {
-                String callId = p.optString("call_id");
-                String itemId = t.callItem.get(callId);
-                if (itemId == null) return false;
-                CodexService.Item it = c.item(itemId, null);
-                String out = outputText(p.opt("output"));
-                java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?:Exit code|exit_code\"?)\\D{0,3}(-?\\d+)").matcher(out);
-                if (m.find()) { try { it.exitCode = Integer.parseInt(m.group(1)); } catch (Exception ignored) {} }
-                if ("commandExecution".equals(it.type) || "dynamicToolCall".equals(it.type)) {
-                    it.text.setLength(0);
-                    it.text.append(out.length() > 16000 ? out.substring(out.length() - 16000) : out);
-                }
-                it.status = "completed";
-                it.done = true;
-                return true;
-            }
-            case "web_search_call": {
-                JSONObject action = p.optJSONObject("action");
-                CodexService.Item it = c.item("r-w-" + p.optString("id", String.valueOf(c.items.size())), "webSearch");
-                it.title = action == null ? "web search" : action.optString("query", action.optString("url", "web search"));
-                it.done = true;
-                return true;
-            }
-            default:
-                return false; // messages and reasoning come from event_msg (legacy rollouts carry both)
-        }
-    }
-
-    private static String commandText(JSONObject p) {
-        JSONObject action = p.optJSONObject("action");
-        JSONArray cmd = action != null ? action.optJSONArray("command") : null;
-        if (cmd == null) {
-            try {
-                JSONObject args = new JSONObject(p.optString("arguments", "{}"));
-                cmd = args.optJSONArray("command");
-                if (cmd == null && args.has("cmd")) return args.optString("cmd");
-                if (cmd == null) return p.optString("name") + " " + args;
-            } catch (Exception e) {
-                return p.optString("name") + " " + p.optString("arguments");
-            }
-        }
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < cmd.length(); i++) { if (i > 0) sb.append(' '); sb.append(cmd.optString(i)); }
-        String s = sb.toString();
-        // ["bash","-lc","real command"] -> real command
-        if (cmd.length() == 3 && cmd.optString(1).startsWith("-") && cmd.optString(0).matches(".*(sh|bash|zsh)$")) s = cmd.optString(2);
-        return s;
-    }
-
-    private static String outputText(Object o) {
-        if (o == null || o == JSONObject.NULL) return "";
-        if (o instanceof JSONObject) {
-            JSONObject j = (JSONObject) o;
-            if (j.has("content")) return outputText(j.opt("content"));
-            if (j.has("output")) return outputText(j.opt("output"));
-            return j.toString();
-        }
-        if (o instanceof JSONArray) {
-            JSONArray a = (JSONArray) o;
-            StringBuilder sb = new StringBuilder();
-            for (int i = 0; i < a.length(); i++) {
-                JSONObject part = a.optJSONObject(i);
-                if (part != null) sb.append(part.optString("text"));
-            }
-            return sb.toString();
-        }
-        String s = o.toString();
-        if (s.startsWith("{")) { try { return outputText(new JSONObject(s)); } catch (Exception ignored) {} }
-        return s;
     }
 
     // ------------------------------------------------------------ helpers

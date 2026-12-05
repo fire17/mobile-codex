@@ -41,6 +41,9 @@ jobs:
       - name: Build proot with USERLAND permission emulation
         run: PROOT_CACHE="$HOME/.cache/mc-proot" bash scripts/build-proot.sh
 
+      - name: Unit tests (rollout parser against real Codex rollout lines)
+        run: ./gradlew --no-daemon testReleaseUnitTest
+
       - name: Build release APK
         env:
           MC_KS_PASS: ${{ secrets.MC_KEYSTORE_PASS }}

@@ -90,7 +90,7 @@ public class ChatActivity extends Activity implements CodexService.Listener {
     private ScrollView scroll;
     private EditText input;
     private Button send;
-    private TextView titleView, modelChip, effortChip, expandBtn, statusLine;
+    private TextView titleView, modelChip, effortChip, expandBtn, statusLine, terminalBtn;
     private final Map<String, View> rendered = new HashMap<>();
     private int renderedCount;
     private boolean renderPending;
@@ -169,6 +169,17 @@ public class ChatActivity extends Activity implements CodexService.Listener {
             return true;
         });
         top.addView(titleView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        // Simple/Full: the real Codex TUI behind this conversation, one tap away
+        terminalBtn = Ui.chip(this, "Terminal");
+        terminalBtn.setContentDescription("Open the Codex terminal");
+        terminalBtn.setVisibility(View.GONE);
+        terminalBtn.setOnClickListener(v -> {
+            CodexService s = svc();
+            if (s != null && s.tui(threadId)) startActivity(new Intent(this, TuiActivity.class).putExtra(TuiActivity.EXTRA_THREAD, threadId));
+        });
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.leftMargin = dp(6);
+        top.addView(terminalBtn, tlp);
         expandBtn = Ui.text(this, "⊕", 24, Ui.FG);
         expandBtn.setPadding(dp(10), 0, dp(6), 0);
         expandBtn.setOnClickListener(v -> toggleExpanded());
@@ -259,6 +270,8 @@ public class ChatActivity extends Activity implements CodexService.Listener {
         String eff = c.nextEffort != null ? c.nextEffort : c.effort;
         effortChip.setText((eff == null ? "effort" : eff) + " ▾");
         expandBtn.setText(c.expanded ? "⊖" : "⊕");
+        CodexService s0 = svc();
+        terminalBtn.setVisibility(s0 != null && s0.tui(threadId) ? View.VISIBLE : View.GONE);
         boolean running = "running".equals(c.state) || "approval".equals(c.state);
         send.setText(running && input.getText().length() == 0 ? "Stop" : "Send");
 
