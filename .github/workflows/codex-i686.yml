@@ -66,6 +66,15 @@ jobs:
           sed -i 's|deny_syscall(&mut rules, libc::SYS_accept);|#[cfg(not(target_arch = "x86"))]\n            deny_syscall(\&mut rules, libc::SYS_accept);|' "$f"
           grep -n -B1 'libc::SYS_accept)' "$f"
           echo "- P2 linux-sandbox/src/seccomp.rs: cfg-gate SYS_accept off on x86 (absent in libc for i386)" >> "$GITHUB_STEP_SUMMARY"
+          # P3: blake3's build.rs compiles AVX-512 C intrinsics on 32-bit x86;
+          # zig's clang rejects them ('requires target feature evex512').
+          # Feature `pure` = portable Rust only (v86 has no AVX anyway).
+          cat >> cli/Cargo.toml <<'EOF'
+
+          [target.i686-unknown-linux-musl.dependencies]
+          blake3 = { version = "=1.8.2", features = ["pure"] }
+          EOF
+          echo "- P3 cli/Cargo.toml: blake3 feature 'pure' on i686 (AVX-512 C intrinsics fail under zig clang on x86-32)" >> "$GITHUB_STEP_SUMMARY"
           git diff --stat
 
       - name: Install Zig
@@ -99,8 +108,9 @@ jobs:
           set -o pipefail
           export STABLE_GIT_COMMIT="$(git rev-parse HEAD)"
           start=$(date +%s)
-          cargo zigbuild --release --target "$TARGET" -p codex-cli --bin codex 2>&1 | tee "$RUNNER_TEMP/build.log" || {
-            echo "::group::first errors"; grep -n -A25 -E '^error' "$RUNNER_TEMP/build.log" | head -200; echo "::endgroup::"; exit 1; }
+          cargo zigbuild --keep-going --release --target "$TARGET" -p codex-cli --bin codex 2>&1 | tee "$RUNNER_TEMP/build.log" || {
+            echo "::group::failed crates"; grep -E '^error: (failed to run custom build command|could not compile)' "$RUNNER_TEMP/build.log" | sort -u; echo "::endgroup::"
+            echo "::group::first errors"; grep -n -A25 -E '^error' "$RUNNER_TEMP/build.log" | head -300; echo "::endgroup::"; exit 1; }
           end=$(date +%s)
           echo "BUILD_SECONDS=$((end-start))" >> "$GITHUB_ENV"
           echo "cargo build seconds: $((end-start))"
