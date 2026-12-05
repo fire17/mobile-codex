@@ -25,7 +25,7 @@ for (const m of (mems.length ? mems : ['512']).map(Number)) {
     console.log(`[${bname}] env ${JSON.stringify(r.env)}`);
     r.pageReadyMs = Date.now() - t0;
     const full = m === 512;
-    const res = await page.evaluate((o) => window.runProbe(o), { lane: bname, wisp, memoryMiB: m, steps: full ? undefined : ['version', 'exec'] });
+    const res = await page.evaluate((o) => window.runProbe(o), { lane: bname, wisp, memoryMiB: m, steps: full ? undefined : ['version', 'exec'], diag: full });
     r.R = res.R; r.S = res.S;
     console.log('SUMMARY ' + JSON.stringify({ browser: bname, version: r.version, coi: r.env.coi, ...res.S }));
     if (res.R.bootError) console.log('consoleTail:\n' + res.R.consoleTail);

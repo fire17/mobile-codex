@@ -84,6 +84,20 @@ elif mount -o ro /dev/wdc /mnt/c 2>/tmp/m2; then echo MOUNTED=ext4; cat /tmp/m1
 else echo MOUNTED=none; cat /tmp/m1 /tmp/m2; fi
 ls -la /mnt/c; grep -E 'MemAvailable' /proc/meminfo`);
 
+  if (o.diag !== false) await sh('diag', `
+echo 1 > /proc/sys/kernel/print-fatal-signals 2>/dev/null; echo 1 > /proc/sys/debug/exception-trace 2>/dev/null
+cat /proc/cpuinfo | head -12; ulimit -a 2>&1 | head -20; cat /proc/sys/vm/overcommit_memory
+od -A d -t x1 /mnt/c/codex | head -4
+dmesg -c >/dev/null 2>&1
+try() { echo "### $1"; shift; "$@" > /tmp/d.out 2>&1; echo "rc=$?"; head -c 600 /tmp/d.out; echo; dmesg -c 2>/dev/null | tail -25; }
+try erofs-lz4hc /mnt/c/codex --version
+mkdir -p /mnt/x /mnt/u
+mount -o ro /dev/wdc /mnt/x 2>&1 && try ext4 /mnt/x/codex --version
+mount -t erofs -o ro /dev/wdd /mnt/u 2>&1 && try erofs-plain /mnt/u/codex --version
+mkdir -p /root/c && cp /mnt/u/codex /root/c/codex 2>&1 && try overlay-rootfs /root/c/codex --version; rm -f /root/c/codex
+try busybox-control /bin/busybox true
+`, 600000);
+
   if (steps.has('version')) await sh('version', `cd /tmp; rss ver /mnt/c/codex --version`, 600000);
   if (steps.has('help')) await sh('help', `cd /tmp; rss help /mnt/c/codex --help`, 600000);
 
