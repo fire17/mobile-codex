@@ -6,7 +6,7 @@
 # Runs the self-test and `codex exec` as codex1 under strace, prints every EPERM/EACCES and asserts:
 #   A1: codex1 writes its transcript (a rollout file appears under its CODEX_HOME/sessions) with no EPERM on it
 #   A2: codex1 gets EACCES/EPERM when reading /home/codex2
-set -uo pipefail
+set -o pipefail
 
 OUT="${OUT:-$PWD/repro-out}"
 mkdir -p "$OUT"
@@ -65,8 +65,8 @@ pr() { # pr <n|root> <script...>
 }
 
 # Profile.createScript (ensureUser + finishUser), as root
-create_user() { local n=$1
-  pr root "set -e; U=codex$n; H=/home/codex$n; ID=$((10000 + n)); chmod 1777 /tmp; chmod 755 /usr/local/bin/codex; mkdir -p /home; \
+create_user() { local num="$1"
+  pr root "set -e; U=codex$num; H=/home/codex$num; ID=$((10000 + num)); chmod 1777 /tmp; chmod 755 /usr/local/bin/codex; mkdir -p /home; \
     if ! id -u \$U >/dev/null 2>&1; then grep -q \"^\$U:\" /etc/group || addgroup -g \$ID \$U; adduser -D -h \$H -s /bin/sh -u \$ID -G \$U \$U; fi; \
     mkdir -p \$H/.codex \$H/work \$H/.tmp; C=\$H/.codex/config.toml; \
     if ! grep -qs '^sandbox_mode' \$C; then { echo 'sandbox_mode = \"danger-full-access\"'; cat \$C 2>/dev/null || true; } > \$C.new; mv \$C.new \$C; fi; \
@@ -74,11 +74,11 @@ create_user() { local n=$1
 }
 
 # Profile.own(): host-side meta files (same format: "<octal mode>\n<uid>\n<gid>\n")
-stamp() { local n=$1 id=$((10000 + n)) home="$ROOT/home/codex$n"
-  write_meta() { printf '%o\n%d\n%d\n' "$3" "$4" "$4" > "$1/.proot-meta-file.$2"; }
+write_meta() { printf '%o\n%d\n%d\n' "$3" "$4" "$4" > "$1/.proot-meta-file.$2"; }
+stamp() { local num="$1"; local id=$((10000 + num)); local home="$ROOT/home/codex$num"
   mkdir -p "$home/.tmp"
   write_meta "$ROOT" home 0755 0
-  write_meta "$ROOT/home" "codex$n" 0700 "$id"
+  write_meta "$ROOT/home" "codex$num" 0700 "$id"
   find "$home" -mindepth 1 ! -name '.proot-meta-file.*' | while read -r f; do
     d="$(dirname "$f")"; b="$(basename "$f")"
     if [ -L "$f" ]; then m=0777; elif [ -d "$f" ]; then m=0700; elif [ -x "$f" ]; then m=0700; else m=0600; fi
