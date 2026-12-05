@@ -265,7 +265,9 @@ final class Profile {
             if (!force && repaired.contains(p.n)) return repairError.get(p.n);
             File home = p.hostHome(c);
             if (home.isDirectory()) dropRootMeta(home);
-            String rootOut = capture(Linux.sh(c, "H=" + p.home() + "; ID=" + p.uid() + "; [ -d $H ] || exit 0; mkdir -p $H/.codex $H/work $H/.tmp; "
+            if (home.isDirectory()) own(c, p, false); // host-side records for /home and the home itself (0700, the user)
+            String rootOut = capture(Linux.sh(c, "[ -f /usr/local/lib/mobilecodex/migrate.sh ] && exec sh /usr/local/lib/mobilecodex/migrate.sh repair " + p.n + "; "
+                    + "H=" + p.home() + "; ID=" + p.uid() + "; [ -d $H ] || exit 0; mkdir -p $H/.codex $H/work $H/.tmp; "
                     + (p.n == 1 ? "if [ -d /root/.codex ]; then for f in /root/.codex/* /root/.codex/.[!.]*; do [ -e \"$f\" ] || continue; "
                     + "b=${f##*/}; [ \"$b\" = auth.json ] && continue; [ -e \"$H/.codex/$b\" ] || mv \"$f\" \"$H/.codex/$b\" 2>&1; done; fi; " : "")
                     + "chown -R $ID:$ID $H 2>&1; chmod 700 $H $H/.codex 2>&1; "

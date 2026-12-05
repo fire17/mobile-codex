@@ -206,6 +206,12 @@ UERR=$(grep -ciE "Operation not permitted|failed to save" "$OUT/codex-exec-upgra
 pr root 'sh /usr/local/lib/mobilecodex/migrate.sh create 2' | tail -1
 echo secret2 > "$OLD/home/codex2/.codex/auth.json"; pr root 'sh /usr/local/lib/mobilecodex/migrate.sh repair 2' >/dev/null
 UX=$(pr 1 'cat /home/codex2/.codex/auth.json 2>&1; ls /home/codex2 2>&1')
+echo "codex1 reading the upgraded /home/codex2: $UX"
+echo "--- ls -la /home as root:"; pr root 'ls -la /home /home/codex2 /home/codex2/.codex 2>&1'
+echo "--- ls -la /home as codex1:"; pr 1 'ls -la /home /home/codex2 2>&1'
+echo "--- proot meta records (host side):"
+for m in "$OLD/home/.proot-meta-file.codex2" "$OLD/home/codex2/.proot-meta-file..codex" "$OLD/home/codex2/.codex/.proot-meta-file.auth.json"; do
+  printf '%s: %s\n' "${m#$OLD}" "$(tr '\n' ' ' < "$m" 2>/dev/null || echo MISSING)"; done
 ROOT="$SAVED_ROOT"
 U1=fail; [ "$SCHEMA" = "$LATEST" ] && U1=pass
 U2=fail; [ -n "$AUTH_AFTER" ] && [ "$AUTH_BEFORE" = "$AUTH_AFTER" ] && U2=pass
@@ -215,6 +221,44 @@ echo "U1 (schema == latest): $U1"
 echo "U2 (auth.json byte-identical after migration): $U2"
 echo "U3 (upgraded codex1 writes its transcript, no EPERM): $U3"
 echo "U4 (upgraded codex1 cannot read /home/codex2): $U4"
+echo "::endgroup::"
+
+echo "::group::(g) Simple/Full rollout discovery + tail THROUGH proot as codex1 (the app's own commands)"
+# TmuxEngine.DISCOVER, extracted from the Java source so CI runs exactly what the app runs
+DISCOVER=$(python3 - "$GITHUB_WORKSPACE/app/src/main/java/dev/mobilecodex/TmuxEngine.java" <<'PY'
+import re, sys
+src = open(sys.argv[1]).read()
+m = re.search(r'static final String DISCOVER = "((?:[^"\\]|\\.)*)";', src)
+print(m.group(1).encode().decode('unicode_escape'))
+PY
+)
+echo "DISCOVER: $DISCOVER"
+pr 1 'cd $HOME/work && OPENAI_API_KEY=dummy-key timeout 90 /usr/local/bin/codex exec --skip-git-repo-check -s danger-full-access -c approval_policy="never" "say hi for the tail check" < /dev/null' > "$OUT/codex-exec-tail.txt" 2>&1
+echo "codex exec as codex1: exit $?"
+LIST=$(pr 1 "set -- /home/codex1/.codex/sessions ''; $DISCOVER")
+echo "$LIST" | head -5
+NEWEST=$(echo "$LIST" | head -1 | cut -d' ' -f2-)
+SID=$(basename "$NEWEST" .jsonl | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+BYID=$(pr 1 "set -- /home/codex1/.codex/sessions '$SID'; $DISCOVER" | head -1 | cut -d' ' -f2-)
+echo "newest: $NEWEST  session id: $SID  by id: $BYID"
+# TmuxEngine.ensureTail: exec tail -n +1 -F <path>, as the account, long-lived (killed here after 5 s)
+TAILED=$(pr 1 "timeout 5 tail -n +1 -F '$NEWEST' 2>/dev/null" | head -50)
+echo "$TAILED" | head -3 | cut -c1-200
+TLINES=$(echo "$TAILED" | grep -c '^{' || true)
+echo "lines streamed: $TLINES"
+# appended lines arrive through the running tail (rollouts grow during a turn)
+( sleep 2; pr 1 "echo '{\"type\":\"mc_probe\",\"payload\":{}}' >> '$NEWEST'" ) &
+FOLLOW=$(pr 1 "timeout 6 tail -n 0 -F '$NEWEST' 2>/dev/null"); wait
+echo "followed: $FOLLOW"
+# and codex2 must NOT be able to tail codex1's rollout
+CROSS=$(pr 2 "timeout 3 tail -n +1 '$NEWEST' 2>&1 | head -2")
+echo "codex2 tailing codex1's rollout: $(echo "$CROSS" | cut -c1-160)"
+T1=fail; [ -n "$NEWEST" ] && [ -n "$SID" ] && [ "$BYID" = "$NEWEST" ] && T1=pass
+T2=fail; [ "${TLINES:-0}" -ge 1 ] && echo "$TAILED" | grep -q '"session_meta"' && echo "$FOLLOW" | grep -q mc_probe && T2=pass
+T3=fail; echo "$CROSS" | grep -q '"session_meta"' || { echo "$CROSS" | grep -qiE "denied|not permitted" && T3=pass; }
+echo "T1 (codex1 discovers its rollout through proot, and again by session id): $T1"
+echo "T2 (tail -F as codex1 streams the rollout incl. session_meta and appended lines): $T2"
+echo "T3 (codex2 cannot tail codex1's rollout): $T3"
 echo "::endgroup::"
 
 echo "::group::assertions"
@@ -234,6 +278,8 @@ echo "codex1 reading /home/codex2: $X"
 A2=fail; echo "$X" | grep -q "secret" || { echo "$X" | grep -qiE "denied|not permitted" && A2=pass; }
 echo "A1 (fresh codex3 writes its transcript, no EPERM): $A1"
 echo "A2 (codex1 cannot read /home/codex2): $A2"
-echo "AR=$AR A0=$A0 A1=$A1 A2=$A2 U1=$U1 U2=$U2 U3=$U3 U4=$U4" > "$OUT/assertions.txt"
+echo "AR=$AR A0=$A0 A1=$A1 A2=$A2 U1=$U1 U2=$U2 U3=$U3 U4=$U4 T1=$T1 T2=$T2 T3=$T3" > "$OUT/assertions.txt"
+cat "$OUT/assertions.txt"
 echo "::endgroup::"
-[ "$A0" = pass ] && [ "$A1" = pass ] && [ "$A2" = pass ] && [ "$U1" = pass ] && [ "$U2" = pass ] && [ "$U3" = pass ] && [ "$U4" = pass ]
+[ "$A0" = pass ] && [ "$A1" = pass ] && [ "$A2" = pass ] && [ "$U1" = pass ] && [ "$U2" = pass ] && [ "$U3" = pass ] && [ "$U4" = pass ] \
+  && [ "$AR" = pass ] && [ "$T1" = pass ] && [ "$T2" = pass ] && [ "$T3" = pass ]

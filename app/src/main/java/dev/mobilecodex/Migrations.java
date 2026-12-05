@@ -100,6 +100,7 @@ final class Migrations {
                     status = "Updating Linux… (checking accounts)";
                     Stages.changedPublic();
                     for (Profile p : ps) Profile.repair(c, p, true);
+                    if (Linux.strict) capture(Linux.sh(c, "sh /usr/local/lib/mobilecodex/migrate.sh root all")); // homes of every account on disk
                     for (Profile p : ps) capture(Linux.shAs(c, p, "sh /usr/local/lib/mobilecodex/migrate.sh user 7"));
                     c.getSharedPreferences("mc", Context.MODE_PRIVATE).edit().putLong("migratedAppVersion", v).apply();
                 }

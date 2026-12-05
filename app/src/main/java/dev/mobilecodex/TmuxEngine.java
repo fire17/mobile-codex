@@ -9,7 +9,6 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
-import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -50,8 +49,12 @@ final class TmuxEngine {
 
     /** Per-conversation tmux/rollout state (main thread). */
     private static final class Tail {
-        String rolloutPath;
-        long offset;
+        String rolloutPath;         // GUEST path (as the account sees it), read through proot as that user
+        volatile Process tailProc;  // long-lived `tail -n +1 -F` as the account's user
+        final java.util.concurrent.ConcurrentLinkedQueue<String> lines = new java.util.concurrent.ConcurrentLinkedQueue<>();
+        long lastDiscovery;
+        String discoveryNote = "";
+        volatile long offset;       // rollout lines applied so far (a restarted tail resumes after them)
         long since;                 // claim rollouts modified after this (ms)
         boolean ready;              // TUI composer visible
         int restarts;
@@ -174,6 +177,7 @@ final class TmuxEngine {
         Process h = holder;
         if (h != null) h.destroy();
         holder = null;
+        for (Tail t : tails.values()) { stopTail(t); t.tailProc = null; }
     }
 
     // ------------------------------------------------------------ conversations
@@ -209,8 +213,7 @@ final class TmuxEngine {
         Tail t = tail(id);
         if (sessionId != null) {
             for (JSONObject p : svc.past) if (sessionId.equals(p.optString("id"))) c.title = CodexService.oneLine(p.optString("preview", c.title));
-            File f = findRolloutById(sessionId);
-            if (f != null) { t.rolloutPath = f.getAbsolutePath(); readRollout(c, t); }
+            t.discoveryNote = "resume " + sessionId; // discovery by id happens on the poll thread
             c.state = "starting";
         }
         svc.convs.put(id, c);
@@ -249,7 +252,7 @@ final class TmuxEngine {
 
     void close(CodexService.Conv c) {
         svc.convs.remove(c.id);
-        tails.remove(c.id);
+        stopTail(tails.remove(c.id));
         new Thread(() -> capture(TMUX + " kill-session -t " + sessionName(c.id) + " 2>/dev/null")).start();
     }
 
@@ -362,6 +365,13 @@ final class TmuxEngine {
                     // the pane tail is needed only to see readiness or why Codex died
                     String pane = capture(TMUX + " capture-pane -p -t " + f[0] + " -S -25 2>/dev/null");
                     found.put(id, new String[]{f[1], f[2], f[3], pane});
+                    CodexService.Conv cc = svc.convs.get(id);
+                    Tail tt = tails.get(id);
+                    if (cc != null && tt != null) {
+                        tt.paneTail = Linux.stripAnsi(pane);
+                        discover(cc, tt);
+                        ensureTail(cc, tt);
+                    }
                 }
                 main.post(() -> apply(found));
             } finally {
@@ -452,7 +462,7 @@ final class TmuxEngine {
             Tail t = tails.get(c.id);
             if (!found.containsKey(c.id) && !"starting".equals(c.state) && (t == null || now - t.since > 20000)) gone.add(c.id);
         }
-        for (String g : gone) { svc.convs.remove(g); tails.remove(g); listChanged = true; }
+        for (String g : gone) { svc.convs.remove(g); stopTail(tails.remove(g)); listChanged = true; }
         if (listChanged) { svc.refreshForeground(); svc.changedAll(); }
     }
 
@@ -484,7 +494,6 @@ final class TmuxEngine {
                 && "running".equals(c.state);
         if (!noRollout && !frozen) return false;
         t.diagShown = true;
-        File dir = sessionsDir();
         String listing = capture("d=\"${CODEX_HOME:-$HOME/.codex}/sessions\"; echo \"$d\"; "
                 + "find \"$d\" -name 'rollout-*.jsonl' 2>/dev/null | wc -l; ls -ld \"$d\" 2>&1 | head -1");
         String low = t.paneTail.toLowerCase();
@@ -497,8 +506,9 @@ final class TmuxEngine {
         sb.append("tmux: ").append(SOCK).append(" · session ").append(sessionName(c.id))
                 .append(" · pane dead=").append(v[0]).append(" status=").append(v[1].isEmpty() ? "-" : v[1]).append('\n');
         sb.append("rollouts (as ").append(prof == null ? "root" : prof.user()).append("): ").append(listing.trim().replace('\n', ' ')).append('\n');
-        sb.append("app reads: ").append(dir.getAbsolutePath()).append(dir.exists() ? "" : " (not visible to the app)").append('\n');
-        sb.append("claimed: ").append(t.rolloutPath == null ? "none" : t.rolloutPath.substring(t.rolloutPath.lastIndexOf('/') + 1)).append('\n');
+        sb.append("ls -t sessions (as ").append(prof == null ? "root" : prof.user()).append("):\n").append(sessionsListing()).append('\n');
+        sb.append("claimed: ").append(t.rolloutPath == null ? "none" : t.rolloutPath.substring(t.rolloutPath.lastIndexOf('/') + 1))
+                .append(" (").append(t.discoveryNote).append(")").append('\n');
         sb.append("screen:\n").append(lastLines(t.paneTail, 15));
         c.info("error", sb.toString());
         return true;
@@ -506,75 +516,113 @@ final class TmuxEngine {
 
     // ------------------------------------------------------------ rollout files
 
-    private File sessionsDir() { return new File(Linux.hostCodexHome(svc, prof), "sessions"); }
+    /** The account's CODEX_HOME/sessions as a guest path (read through proot, never with host file IO). */
+    private String guestSessions() { return (prof == null ? "/root/.codex" : prof.codexHome()) + "/sessions"; }
 
-    private File findRolloutById(String uuid) {
-        List<File> all = new ArrayList<>();
-        listRollouts(sessionsDir(), 0, all);
-        for (File f : all) if (f.getName().contains(uuid)) return f;
-        return null;
-    }
+    /**
+     * Rollout files of this account as "mtimeSeconds path" rows, newest first (guest paths), listed by the
+     * account's own user through proot in ONE command. Shared with CI: scripts/repro-userland.sh runs the
+     * same pipeline as codex1 (keep {@link #DISCOVER} and the CI copy identical).
+     */
+    static final String DISCOVER = "find \"$1\" -name \"rollout-*$2*.jsonl\" -exec stat -c '%Y %n' {} + 2>/dev/null | sort -rn | head -40";
 
-    private static void listRollouts(File dir, int depth, List<File> out) {
-        File[] kids = dir.listFiles();
-        if (kids == null) return;
-        for (File k : kids) {
-            if (k.isDirectory() && depth < 3) listRollouts(k, depth + 1, out);
-            else if (k.getName().startsWith("rollout-") && k.getName().endsWith(".jsonl")) out.add(k);
+    private List<String[]> listGuestRollouts(String nameFilter) {
+        String out = capture("set -- " + Linux.quote(guestSessions()) + " " + Linux.quote(nameFilter == null ? "" : nameFilter) + "; " + DISCOVER);
+        List<String[]> l = new ArrayList<>();
+        for (String x : out.split("\n")) {
+            x = x.trim();
+            int sp = x.indexOf(' ');
+            if (sp > 0 && x.endsWith(".jsonl")) l.add(new String[]{x.substring(0, sp), x.substring(sp + 1)});
         }
+        return l;
     }
 
-    /** New TUI sessions create their rollout lazily (on the first message); claim the newest unclaimed one. */
-    private void claimRollout(CodexService.Conv c, Tail t) {
+    /** Last lines of `ls -t` of the account's sessions tree (for the stall bubble). */
+    String sessionsListing() {
+        return capture("ls -t " + guestSessions() + "/*/*/*/ 2>&1 | head -8; ls -ld " + guestSessions() + " 2>&1").trim();
+    }
+
+    /** The TUI's own session id from the screen ("session: <uuid>" / "Session ID: <uuid>"), if it shows one. */
+    private static String sessionIdFromPane(String pane) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?i)session(?: id)?:?\\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})").matcher(pane);
+        return m.find() ? m.group(1) : null;
+    }
+
+    /**
+     * Picks this conversation's rollout deterministically: by session id (resume, or printed by the TUI);
+     * otherwise the newest unclaimed rollout created after this conversation started, confirmed by reading its
+     * session_meta cwd/timestamp through proot. Runs on the poll thread (it executes proot commands).
+     */
+    private void discover(CodexService.Conv c, Tail t) {
         if (t.rolloutPath != null) return;
-        if (c.sessionId != null) {
-            File f = findRolloutById(c.sessionId);
-            if (f != null) t.rolloutPath = f.getAbsolutePath();
-            return;
+        long now = System.currentTimeMillis();
+        if (now - t.lastDiscovery < 2000) return;
+        t.lastDiscovery = now;
+        String sid = c.sessionId != null ? c.sessionId : sessionIdFromPane(t.paneTail);
+        if (sid != null) {
+            List<String[]> byId = listGuestRollouts(sid);
+            if (!byId.isEmpty()) { t.rolloutPath = byId.get(0)[1]; t.discoveryNote = "by session id"; return; }
+            if (c.sessionId != null) { t.discoveryNote = "session " + sid + " has no file yet"; return; } // resume: wait for it
         }
         Set<String> claimed = new HashSet<>();
-        for (Tail o : tails.values()) if (o.rolloutPath != null) claimed.add(o.rolloutPath);
-        List<File> all = new ArrayList<>();
-        listRollouts(sessionsDir(), 0, all);
-        File best = null;
-        for (File f : all) {
-            if (claimed.contains(f.getAbsolutePath()) || f.lastModified() < t.since - 3000) continue;
-            if (best == null || f.lastModified() > best.lastModified()) best = f;
+        for (Tail o : tails.values()) if (o != t && o.rolloutPath != null) claimed.add(o.rolloutPath);
+        long sinceSec = (t.since - 5000) / 1000;
+        List<String[]> all = listGuestRollouts(null);
+        for (String[] f : all) {
+            long mt;
+            try { mt = Long.parseLong(f[0]); } catch (Exception e) { continue; }
+            if (mt < sinceSec) break; // newest first: everything below is older than this conversation
+            if (claimed.contains(f[1])) continue;
+            t.rolloutPath = f[1];
+            t.discoveryNote = "newest unclaimed after start";
+            return;
         }
-        if (best != null) {
-            t.rolloutPath = best.getAbsolutePath();
-            String n = best.getName();
-            if (n.length() > 42) c.sessionId = n.substring(n.length() - 42, n.length() - 6); // ...-<uuid>.jsonl
-            Prefs.rememberSessionEngine(svc, c.sessionId, c.engine);
-        }
+        t.discoveryNote = "no new rollout yet (" + all.size() + " files as " + (prof == null ? "root" : prof.user()) + ")";
     }
 
-    /** Reads new complete lines from this conversation's rollout. Returns true if anything changed. */
+    /** Starts (once) a long-lived `tail -F` of the claimed rollout as the account's user; lines are queued. */
+    private void ensureTail(CodexService.Conv c, Tail t) {
+        if (t.rolloutPath == null) return;
+        Process p = t.tailProc;
+        if (p != null) { try { p.exitValue(); } catch (IllegalThreadStateException alive) { return; } }
+        String name = t.rolloutPath.substring(t.rolloutPath.lastIndexOf('/') + 1);
+        String uuid = name.length() > 42 ? name.substring(name.length() - 42, name.length() - 6) : null;
+        if (uuid != null && c.sessionId == null) { c.sessionId = uuid; Prefs.rememberSessionEngine(svc, uuid, c.engine); }
+        try {
+            // resume from where we were: skip the lines already applied
+            t.lines.clear(); // unapplied lines are re-read from t.offset
+            long skip = t.offset;
+            Process tp = Linux.userShellAs(svc, prof, "exec tail -n +" + (skip + 1) + " -F " + Linux.quote(t.rolloutPath) + " 2>/dev/null").start();
+            tp.getOutputStream().close();
+            t.tailProc = tp;
+            Thread r = new Thread(() -> {
+                try (java.io.BufferedReader in = new java.io.BufferedReader(new java.io.InputStreamReader(tp.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = in.readLine()) != null && t.tailProc == tp) t.lines.add(line);
+                } catch (Exception ignored) {}
+            }, "rollout-tail");
+            r.setDaemon(true);
+            r.start();
+        } catch (Exception ignored) {}
+    }
+
+    /** Applies queued rollout lines (main thread). t.offset counts applied lines. */
     private boolean readRollout(CodexService.Conv c, Tail t) {
-        claimRollout(c, t);
-        if (t.rolloutPath == null) return false;
-        File f = new File(t.rolloutPath);
-        long len = f.length();
-        if (len <= t.offset) return false;
         boolean changed = false;
-        try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
-            raf.seek(t.offset);
-            byte[] buf = new byte[(int) Math.min(len - t.offset, 4 * 1024 * 1024)];
-            raf.readFully(buf);
-            int start = 0;
-            for (int i = 0; i < buf.length; i++) {
-                if (buf[i] != '\n') continue;
-                String line = new String(buf, start, i - start, StandardCharsets.UTF_8).trim();
-                start = i + 1;
-                if (line.startsWith("{")) {
-                    try { if (applyLine(c, t, new JSONObject(line))) changed = true; } catch (Exception ignored) {}
-                }
-            }
-            t.offset += start; // keep a partial last line for the next read
-        } catch (Exception ignored) {
+        String line;
+        while ((line = t.lines.poll()) != null) {
+            t.offset++;
+            line = line.trim();
+            if (!line.startsWith("{")) continue;
+            try { if (applyLine(c, t, new JSONObject(line))) changed = true; } catch (Exception ignored) {}
         }
         if (changed) c.lastActivity = System.currentTimeMillis();
         return changed;
+    }
+
+    private void stopTail(Tail t) {
+        Process p = t == null ? null : t.tailProc;
+        if (p != null) p.destroy();
     }
 
     /** Maps one rollout line ({timestamp, type, payload}) onto the shared conversation model. */

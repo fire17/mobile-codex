@@ -26,8 +26,32 @@ finish_user() {
   if ! grep -qs '^sandbox_mode' $C; then
     { echo 'sandbox_mode = "danger-full-access"'; cat $C 2>/dev/null || true; } > $C.new; mv $C.new $C
   fi
-  chown -R $ID:$ID $H || true; chmod 700 $H || true
+  stamp_home; chown -R $ID:$ID $H || true; chmod 700 $H || true
   echo "MC_OK $(id -u $U):$(id -g $U)"
+}
+
+# proot USERLAND keeps ownership in "<dir>/.proot-meta-file.<name>" ("<octal mode>\n<uid>\n<gid>\n").
+# chown/chmod only UPDATE an existing record (fake_id0/chown.c:59-60, chmod.c:86-87); a path WITHOUT one is
+# "owned by whoever asks, 0755" (helper_functions.c read_meta_file), i.e. readable by every account.
+# So the repair writes the missing (or root-owned, left by root-side mkdir/adduser) records itself, as root
+# inside the guest (the same files proot reads), before chown/chmod.
+# (proot gives the record it creates a record of its own: drop that one, it describes nothing)
+meta_rec() { printf '%s\n%s\n%s\n' "$2" "$3" "$3" > "${1%/*}/.proot-meta-file.${1##*/}"
+  mm="${1%/*}/.proot-meta-file..proot-meta-file.${1##*/}"; [ ! -e "$mm" ] || rm -f "$mm"; }
+
+stamp_home() {
+  meta_rec /home 755 0
+  meta_rec $H 700 $ID
+  # paths whose record names another owner (batched: one awk per find chunk) + paths with no record at all
+  { find $H -mindepth 1 -type f -name '.proot-meta-file.*' -exec awk -v id=$ID 'FNR==2 && $1!=id {
+        n=FILENAME; sub(/.*\/\.proot-meta-file\./, "", n); if (n ~ /^\.proot-meta-file\./) next
+        d=FILENAME; sub(/\/[^\/]*$/, "", d); print d "/" n }' {} + 2>/dev/null
+    find $H -mindepth 1 ! -name '.proot-meta-file.*' 2>/dev/null | while IFS= read -r f; do
+      [ -e "${f%/*}/.proot-meta-file.${f##*/}" ] || echo "$f"; done
+  } | while IFS= read -r f; do
+    if [ -L "$f" ]; then m=777; elif [ -d "$f" ]; then m=700; elif [ -f "$f" ] && [ -x "$f" ]; then m=700; elif [ -e "$f" ]; then m=600; else continue; fi
+    meta_rec "$f" $m $ID
+  done
 }
 
 repair() {
@@ -41,6 +65,7 @@ repair() {
       [ -e "$H/.codex/$b" ] || mv "$f" "$H/.codex/$b"
     done
   fi
+  stamp_home
   chown -R $ID:$ID $H
   chmod 700 $H $H/.codex
   find $H/.codex $H/.tmp -type d ! -name '.proot-meta-file.*' -exec chmod 700 {} +
@@ -110,6 +135,9 @@ root)
      echo MC_STEP_OK ;;
   5|7) # account steps run as each user; make sure the users exist and own their homes first
      for N in "$@"; do ensure_user "$N" >/dev/null 2>&1; repair "$N" >/dev/null 2>&1; done
+     echo MC_STEP_OK ;;
+  all) # ownership repair of EVERY account home (/home/codex*), not only the listed ones
+     for d in /home/codex*; do [ -d "$d" ] || continue; N=${d#/home/codex}; case "$N" in ''|*[!0-9]*) continue ;; esac; repair "$N" >/dev/null 2>&1; done
      echo MC_STEP_OK ;;
   *) echo "unknown step $n" ;;
   esac ;;
