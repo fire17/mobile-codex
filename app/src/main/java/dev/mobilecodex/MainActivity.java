@@ -2,15 +2,13 @@ package dev.mobilecodex;
 
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
-import android.content.ClipData;
-import android.content.ClipboardManager;
-import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -25,14 +23,11 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import android.widget.Toast;
 
-import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -44,10 +39,6 @@ public class MainActivity extends Activity {
     private static final int DIM = Color.rgb(142, 142, 160);
     private static final int BUBBLE_ME = Color.rgb(48, 48, 48);
     private static final int BUBBLE_AI = Color.rgb(28, 28, 30);
-
-    private static final Pattern AUTH_URL = Pattern.compile("https://auth\\.openai\\.com/\\S+");
-    private static final Pattern ANY_URL = Pattern.compile("https://\\S+");
-    private static final Pattern USER_CODE = Pattern.compile("\\b[A-Z0-9]{4}-[A-Z0-9]{4,5}\\b");
 
     static final String INSTALL_SCRIPT =
             "set -e; mkdir -p /usr/local/bin /root/.codex /root/work; cd /tmp; "
@@ -64,8 +55,6 @@ public class MainActivity extends Activity {
     private TextView status, version;
     private ProgressBar spinner;
     private Button signIn;
-    private LinearLayout codeBox;
-    private TextView codeText;
 
     // chat screen
     private LinearLayout messages;
@@ -73,8 +62,8 @@ public class MainActivity extends Activity {
     private EditText input;
     private Button send;
 
-    private volatile Process loginProc, chatProc;
-    private boolean urlOpened;
+    private volatile Process chatProc;
+    private boolean urlOpened, loginStarted;
     private boolean chatStarted;
 
     @Override
@@ -165,29 +154,9 @@ public class MainActivity extends Activity {
         signIn = pill("Sign in with ChatGPT", Color.WHITE, Color.BLACK);
         signIn.setEnabled(false);
         signIn.setAlpha(0.35f);
-        signIn.setOnClickListener(v -> startLogin(false));
+        signIn.setOnClickListener(v -> startLogin());
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         root.addView(signIn, lp);
-
-        codeBox = new LinearLayout(this);
-        codeBox.setOrientation(LinearLayout.VERTICAL);
-        codeBox.setGravity(Gravity.CENTER);
-        codeBox.setVisibility(View.GONE);
-        codeBox.setPadding(0, dp(24), 0, 0);
-        codeBox.addView(text("Enter this code in the browser:", 14, DIM));
-        codeText = text("", 34, FG);
-        codeText.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        codeText.setTextIsSelectable(true);
-        codeText.setPadding(0, dp(8), 0, dp(8));
-        codeBox.addView(codeText);
-        Button copy = pill("Copy code", Color.rgb(48, 48, 48), FG);
-        copy.setOnClickListener(v -> {
-            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("code", codeText.getText()));
-            Toast.makeText(this, "Code copied", Toast.LENGTH_SHORT).show();
-        });
-        codeBox.addView(copy);
-        root.addView(codeBox);
 
         version = text("", 12, DIM);
         version.setGravity(Gravity.CENTER);
@@ -290,94 +259,47 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------ sign in
 
-    private void startLogin(boolean deviceAuth) {
+    /** The login runs in LoginService (foreground + WakeLock) so it survives while the browser is in front. */
+    private final LoginService.Listener loginListener = new LoginService.Listener() {
+        @Override public void onUrl(String url) { ui.post(() -> openUrlOnce(url)); }
+        @Override public void onDone(int exit, String error) { ui.post(() -> finishLogin(exit, error)); }
+    };
+
+    private void startLogin() {
         signIn.setEnabled(false);
         signIn.setAlpha(0.35f);
         urlOpened = false;
-        setStatus(deviceAuth ? "Starting device sign-in…" : "Opening sign-in…", true);
-        File marker = new File(Linux.rootfs(this), "tmp/.mc-open-url");
-        marker.delete();
-        new Thread(() -> {
-            int code = -1;
-            final StringBuilder log = new StringBuilder();
-            try {
-                Process p = Linux.sh(this, deviceAuth ? "exec /usr/local/bin/codex login --device-auth"
-                        : "exec /usr/local/bin/codex login").start();
-                loginProc = p;
-                p.getOutputStream().close();
-                if (!deviceAuth) {
-                    ui.postDelayed(() -> { // fallback if no URL shows up
-                        if (!urlOpened && loginProc == p) { p.destroy(); }
-                    }, 20000);
-                    pollMarker(marker, p);
-                }
-                BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
-                String line;
-                while ((line = r.readLine()) != null) {
-                    line = Linux.stripAnsi(line);
-                    log.append(line).append('\n');
-                    handleLoginLine(line, deviceAuth);
-                }
-                code = p.waitFor();
-            } catch (Exception e) {
-                log.append(e);
-            }
-            loginProc = null;
-            final int exit = code;
-            ui.post(() -> {
-                codeBox.setVisibility(View.GONE);
-                if (Linux.authFile(this).exists()) {
-                    setStatus("Signed in ✓", false);
-                    ui.postDelayed(this::showChat, 700);
-                } else if (!deviceAuth && !urlOpened) {
-                    startLogin(true);
-                } else {
-                    setStatus("Sign-in didn't finish (exit " + exit + "). Try again.", false);
-                    version.setText(tail(log.toString().trim(), 300));
-                    signIn.setEnabled(true);
-                    signIn.setAlpha(1f);
-                }
-            });
-        }).start();
+        loginStarted = true;
+        version.setText("");
+        setStatus("Opening sign-in…", true);
+        LoginService.listener = loginListener;
+        Intent svc = new Intent(this, LoginService.class);
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc); else startService(svc);
     }
 
-    private void pollMarker(File marker, Process p) {
-        ui.postDelayed(new Runnable() {
-            @Override public void run() {
-                if (loginProc != p) return;
-                if (marker.exists()) {
-                    String url = readSmall(marker).trim();
-                    marker.delete();
-                    if (url.startsWith("https://")) openUrlOnce(url);
-                }
-                ui.postDelayed(this, 500);
-            }
-        }, 500);
+    private void finishLogin(int exit, String error) {
+        if (checkSignedIn()) return;
+        setStatus("Sign-in didn't finish. Please try again.", false);
+        version.setText(error == null ? "" : error);
+        signIn.setEnabled(true);
+        signIn.setAlpha(1f);
     }
 
-    private void handleLoginLine(String line, boolean deviceAuth) {
-        if (deviceAuth) {
-            Matcher c = USER_CODE.matcher(line);
-            if (c.find()) {
-                String code = c.group();
-                ui.post(() -> {
-                    codeText.setText(code);
-                    codeBox.setVisibility(View.VISIBLE);
-                    setStatus("Waiting for you to approve in the browser…", true);
-                });
-            }
-            Matcher u = ANY_URL.matcher(line);
-            if (u.find()) {
-                String url = trimUrl(u.group());
-                ui.postDelayed(() -> openUrlOnce(url), 600);
-            }
-        } else {
-            Matcher m = AUTH_URL.matcher(line);
-            if (m.find()) {
-                String url = trimUrl(m.group());
-                ui.post(() -> openUrlOnce(url));
-            }
-        }
+    /** Existence check only; auth.json is never read. */
+    private boolean checkSignedIn() {
+        if (chatStarted) return true;
+        if (!Linux.authFile(this).exists()) return false;
+        setStatus("Signed in ✓", false);
+        version.setText("");
+        ui.postDelayed(this::showChat, 700);
+        return true;
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (LoginService.isRunning()) { LoginService.listener = loginListener; loginStarted = true; }
+        if (loginStarted && status != null) checkSignedIn(); // back from the browser
     }
 
     private void openUrlOnce(String url) {
@@ -404,11 +326,6 @@ public class MainActivity extends Activity {
                 startActivity(w);
             }
         }
-    }
-
-    private static String trimUrl(String u) {
-        while (!u.isEmpty() && ".,;:)]}>'\"".indexOf(u.charAt(u.length() - 1)) >= 0) u = u.substring(0, u.length() - 1);
-        return u;
     }
 
     private static String readSmall(File f) {
@@ -537,9 +454,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        Process p = loginProc;
-        if (p != null) p.destroy();
-        p = chatProc;
+        if (LoginService.listener == loginListener) LoginService.listener = null;
+        Process p = chatProc;
         if (p != null) p.destroy();
         super.onDestroy();
     }

@@ -33,6 +33,11 @@ final class Linux {
                 "-w", "/root",
                 "/usr/bin/env", "-i", "HOME=/root", "TERM=dumb", "NO_COLOR=1", "LANG=C.UTF-8",
                 "PATH=" + PATH, "BROWSER=/usr/local/bin/mc-open"));
+        // codex uses rustls with native roots (rustls-native-certs), which honors SSL_CERT_FILE.
+        if (new File(root, "etc/ssl/certs/ca-certificates.crt").exists()) {
+            cmd.add("SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt");
+            cmd.add("SSL_CERT_DIR=/etc/ssl/certs");
+        }
         cmd.addAll(Arrays.asList(extraEnv));
         cmd.add("/bin/sh");
         cmd.add("-c");
