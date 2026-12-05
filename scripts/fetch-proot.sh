@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Fetches proot + its libs from the Termux apt repo and places them as jniLibs.
+# Fetches the prebuilt Termux proot + its libs and places them as jniLibs. The prebuilt proot is
+# shipped as libproot-termux.so: the app's fallback if the USERLAND build (build-proot.sh) fails.
 set -euo pipefail
 REPO=https://packages.termux.dev/apt/termux-main
 OUT="$(cd "$(dirname "$0")/.." && pwd)/app/src/main/jniLibs/arm64-v8a"
@@ -36,8 +37,8 @@ pick() { # pick <pattern> -> first regular file or symlink target matching path
 }
 
 mkdir -p "$OUT"
-cp -L "$(pick '*/usr/bin/proot')" "$OUT/libproot.so"
-cp -L "$(pick '*/usr/libexec/proot/loader')" "$OUT/libproot-loader.so"
+cp -L "$(pick '*/usr/bin/proot')" "$OUT/libproot-termux.so"
+cp -L "$(pick '*/usr/libexec/proot/loader')" "$OUT/libproot-termux-loader.so"
 cp -L "$(pick '*/usr/lib/libtalloc.so.2')" "$OUT/libtalloc.so"
 cp -L "$(pick '*/usr/lib/libandroid-shmem.so')" "$OUT/libandroid-shmem.so"
 chmod 755 "$OUT"/*.so

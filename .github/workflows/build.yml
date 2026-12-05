@@ -29,8 +29,17 @@ jobs:
           echo "$MC_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/mc.p12"
           echo "MC_KS_PATH=$RUNNER_TEMP/mc.p12" >> "$GITHUB_ENV"
 
-      - name: Fetch proot from Termux packages
+      - name: Fetch prebuilt proot (fallback) from Termux packages
         run: bash scripts/fetch-proot.sh
+
+      - name: Cache USERLAND proot build
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mc-proot
+          key: proot-userland-5.1.107.104-ndk27.2.12479018-api24-${{ hashFiles('scripts/build-proot.sh') }}
+
+      - name: Build proot with USERLAND permission emulation
+        run: PROOT_CACHE="$HOME/.cache/mc-proot" bash scripts/build-proot.sh
 
       - name: Build release APK
         env:
@@ -61,5 +70,8 @@ jobs:
           else
             TAG="$GITHUB_REF_NAME"; TITLE="Mobile Codex ($GITHUB_REF_NAME preview)"
           fi
+          # a branch build must never touch the rolling "latest" release
+          if [ "$GITHUB_REF_NAME" != main ] && [ "$TAG" = latest ]; then echo "refusing to publish $GITHUB_REF_NAME to latest"; exit 1; fi
+          echo "publishing to release tag: $TAG"
           gh release create "$TAG" mobile-codex.apk --prerelease --target "$GITHUB_SHA" --title "$TITLE" --notes "Rolling build of ${GITHUB_SHA}" \
             || gh release upload "$TAG" mobile-codex.apk --clobber

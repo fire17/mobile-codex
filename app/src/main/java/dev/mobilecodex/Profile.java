@@ -144,7 +144,7 @@ final class Profile {
                 + "grep -q \"^$U:\" /etc/group || addgroup -g $ID $U; "
                 + "adduser -D -h $H -s /bin/sh -u $ID -G $U $U; "
                 + "fi; "
-                + "mkdir -p $H/.codex $H/work; ";
+                + "mkdir -p $H/.codex $H/work $H/.tmp; ";
     }
 
     /** Sandbox config (landlock/seccomp do not work under proot), ownership, private home. */
@@ -169,6 +169,80 @@ final class Profile {
                 + "for f in /root/work/* /root/work/.[!.]*; do [ -e \"$f\" ] || continue; b=${f##*/}; "
                 + "[ -e \"$H/work/$b\" ] || mv \"$f\" \"$H/work/$b\"; done; fi; "
                 + finishUser();
+    }
+
+    // ------------------------------------------------------------ ownership (USERLAND proot meta files)
+
+    /*
+     * The USERLAND proot keeps each file's emulated owner and mode in "<dir>/.proot-meta-file.<name>", text
+     * "<octal mode>\n<uid>\n<gid>\n" (fake_id0/helper_functions.c write_meta_file/read_meta_file); a file
+     * without one counts as owned by whoever asks, mode 755. Files from before USERLAND (the rootfs, a migrated
+     * login) have none, so the app writes them itself: the home 0700 and everything in it owned by the user.
+     * Files codex creates later get their meta file from proot (owner = the user running it).
+     */
+    static final String META = ".proot-meta-file.";
+    private static final int STAMP_VERSION = 1;
+
+    private static File stampMarker(Context c, int n) { return new File(c.getFilesDir(), ".owned-codex" + n + "-v" + STAMP_VERSION); }
+
+    /** chown -R codex<N> + chmod 700 on the home, done on the host side. Idempotent; full walk once per home. */
+    static void own(Context c, Profile p, boolean force) {
+        File home = p.hostHome(c);
+        if (!home.isDirectory()) return;
+        File homes = home.getParentFile();
+        new File(home, ".tmp").mkdirs(); // TMPDIR, so temp files stay inside the private home
+        writeMeta(homes.getParentFile(), "home", 0755, 0); // /home: root, 755
+        writeMeta(homes, p.user(), 0700, p.uid());      // /home/codex<N>: the user, 700
+        if (!force && stampMarker(c, p.n).exists()) return;
+        walk(home, p.uid());
+        try { new java.io.FileOutputStream(stampMarker(c, p.n)).close(); } catch (Exception ignored) {}
+    }
+
+    private static void walk(File dir, int uid) {
+        String[] names = dir.list();
+        if (names == null) return;
+        for (String name : names) {
+            if (name.startsWith(META)) continue;
+            File f = new File(dir, name);
+            boolean isDir, isLink, exec;
+            try {
+                android.system.StructStat st = android.system.Os.lstat(f.getPath());
+                isDir = android.system.OsConstants.S_ISDIR(st.st_mode);
+                isLink = android.system.OsConstants.S_ISLNK(st.st_mode);
+                exec = (st.st_mode & 0100) != 0;
+            } catch (Exception e) {
+                continue;
+            }
+            int mode = isDir ? 0700 : isLink ? 0777 : exec ? 0700 : 0600;
+            Integer kept = metaMode(new File(dir, META + name));
+            if (kept != null && !isDir) mode = kept & ~077; // keep the owner bits codex chose, drop group/other
+            writeMeta(dir, name, mode, uid);
+            if (isDir && !isLink) walk(f, uid);
+        }
+    }
+
+    private static Integer metaMode(File meta) {
+        if (!meta.exists()) return null;
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(meta))) {
+            String l = r.readLine();
+            return l == null ? null : Integer.parseInt(l.trim(), 8);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static void writeMeta(File dir, String name, int mode, int uid) {
+        if (dir == null) return;
+        try (OutputStream out = new FileOutputStream(new File(dir, META + name))) {
+            out.write((Integer.toOctalString(mode) + "\n" + uid + "\n" + uid + "\n").getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Leftovers of a removed account: its home's meta file and the stamp marker. */
+    static void forget(Context c, int n) {
+        new File(new File(Linux.rootfs(c), "home"), META + "codex" + n).delete();
+        stampMarker(c, n).delete();
     }
 
     static String removeScript(int n) {

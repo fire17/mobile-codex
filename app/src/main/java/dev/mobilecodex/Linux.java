@@ -24,6 +24,59 @@ final class Linux {
 
     private Linux() {}
 
+    // ------------------------------------------------------------ which proot
+
+    /** libproot.so = proot built with USERLAND (real per-user file permissions); libproot-termux.so = prebuilt fallback. */
+    private static volatile String proot = "libproot.so", loader = "libproot-loader.so";
+    private static volatile boolean chosen, enforcing;
+
+    /** True when the USERLAND proot is in use, i.e. a 0700 home is really private from other accounts. */
+    static boolean enforcing() { return enforcing; }
+
+    /**
+     * Blocking, once per process, after the rootfs exists: runs a tiny command through the USERLAND proot and
+     * falls back to the prebuilt Termux proot if that fails, so a bad build can never brick the app.
+     */
+    static synchronized void chooseProot(Context c) {
+        if (chosen) return;
+        String nativeDir = c.getApplicationInfo().nativeLibraryDir;
+        boolean haveUserland = new File(nativeDir, "libproot.so").exists() && new File(nativeDir, "libproot-loader.so").exists();
+        boolean haveTermux = new File(nativeDir, "libproot-termux.so").exists();
+        if (haveUserland && (!haveTermux || probe(c))) {
+            enforcing = true;
+        } else if (haveTermux) {
+            proot = "libproot-termux.so";
+            loader = "libproot-termux-loader.so";
+            enforcing = false;
+        }
+        chosen = true;
+    }
+
+    private static boolean probe(Context c) {
+        Process p = null;
+        try {
+            List<String> cmd = prootArgs(c, null, "dumb");
+            cmd.addAll(Arrays.asList("/bin/sh", "-c", "echo MC_PROBE_$((40+2))"));
+            p = build(c, cmd).start();
+            p.getOutputStream().close();
+            final Process fp = p;
+            Thread killer = new Thread(() -> { try { Thread.sleep(15000); } catch (InterruptedException ignored) {} fp.destroy(); });
+            killer.setDaemon(true);
+            killer.start();
+            StringBuilder sb = new StringBuilder();
+            try (java.io.InputStream in = p.getInputStream()) {
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = in.read(buf)) > 0 && sb.length() < 8192) sb.append(new String(buf, 0, n, java.nio.charset.StandardCharsets.UTF_8));
+            }
+            return p.waitFor() == 0 && sb.toString().contains("MC_PROBE_42");
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (p != null) p.destroy();
+        }
+    }
+
     static File rootfs(Context c) { return Bootstrap.rootfs(c); }
     static File codexBin(Context c) { return new File(rootfs(c), "usr/local/bin/codex"); }
     /** Pre-accounts (root) login; only used to detect what to migrate. Never read. */
@@ -34,7 +87,7 @@ final class Linux {
         String nativeDir = c.getApplicationInfo().nativeLibraryDir;
         String root = rootfs(c).getAbsolutePath();
         List<String> cmd = new ArrayList<>(Arrays.asList(
-                nativeDir + "/libproot.so", "--kill-on-exit", "--link2symlink"));
+                nativeDir + "/" + proot, "--kill-on-exit", "--link2symlink"));
         if (p == null) cmd.add("-0");
         else { cmd.add("-i"); cmd.add(p.uid() + ":" + p.uid()); }
         cmd.addAll(Arrays.asList("-L", "--sysvipc",
@@ -47,7 +100,7 @@ final class Linux {
             cmd.addAll(Arrays.asList("HOME=/root", "USER=root", "LOGNAME=root"));
         } else {
             cmd.addAll(Arrays.asList("HOME=" + p.home(), "USER=" + p.user(), "LOGNAME=" + p.user(),
-                    "CODEX_HOME=" + p.codexHome()));
+                    "CODEX_HOME=" + p.codexHome(), "TMPDIR=" + p.home() + "/.tmp"));
         }
         cmd.addAll(Arrays.asList("TERM=" + term, "LANG=C.UTF-8", "PATH=" + PATH, "BROWSER=/usr/local/bin/mc-open"));
         if ("dumb".equals(term)) cmd.add("NO_COLOR=1");
@@ -65,7 +118,7 @@ final class Linux {
         String nativeDir = c.getApplicationInfo().nativeLibraryDir;
         return new String[] {
                 "LD_LIBRARY_PATH=" + files + "/lib:" + nativeDir,
-                "PROOT_LOADER=" + nativeDir + "/libproot-loader.so",
+                "PROOT_LOADER=" + nativeDir + "/" + loader,
                 "PROOT_TMP_DIR=" + files + "/tmp",
         };
     }
@@ -88,9 +141,16 @@ final class Linux {
         cmd.addAll(Arrays.asList(extraEnv));
         cmd.add("/bin/sh");
         cmd.add("-c");
-        cmd.add(script);
+        cmd.add(p == null ? script : PRIVATE + script);
         return build(c, cmd);
     }
+
+    /**
+     * Every file an account creates is private to it (USERLAND proot records the mode at creation). Belt and braces:
+     * USERLAND checks a path's parent directories only up to the caller's cwd (fake_id0/helper_functions.c
+     * check_dir_perms), so private files, not just a private home, are what keep accounts apart.
+     */
+    private static final String PRIVATE = "umask 077; ";
 
     /** /bin/sh -c script as root. Setup and user management only. */
     static ProcessBuilder sh(Context c, String script, String... extraEnv) {
@@ -100,7 +160,8 @@ final class Linux {
     /** The codex binary itself, run as profile p's user with its own HOME and CODEX_HOME. */
     static ProcessBuilder codexProcess(Context c, Profile p, String... args) {
         List<String> cmd = prootArgs(c, p, "dumb");
-        cmd.add(CODEX);
+        if (p != null) cmd.addAll(Arrays.asList("/bin/sh", "-c", PRIVATE + "exec " + CODEX + " \"$@\"", "codex"));
+        else cmd.add(CODEX);
         cmd.addAll(Arrays.asList(args));
         return build(c, cmd);
     }

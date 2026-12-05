@@ -119,6 +119,7 @@ public class LoginService extends Service {
     private void runLogin(Profile profile) {
         File marker = new File(Linux.rootfs(this), "tmp/.mc-open-url");
         marker.delete();
+        new File(Linux.rootfs(this), "tmp/" + Profile.META + ".mc-open-url").delete(); // else the next user can't overwrite it
         int exit = -1;
         String error = null;
         try {

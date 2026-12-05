@@ -228,6 +228,7 @@ public class MainActivity extends Activity {
 
     /** Called on a background thread once Linux + Codex are ready: migrate, tidy, then show accounts. */
     private void setReady() {
+        Linux.chooseProot(this);
         reconcileProfiles();
         ui.post(() -> {
             ready = true;
@@ -251,6 +252,7 @@ public class MainActivity extends Activity {
             String out = runCapture(Profile.migrateScript());
             Profile p1 = new Profile(1, "", 0);
             if (out.contains("MC_OK") && p1.signedIn(this)) {
+                Profile.own(this, p1, true);
                 Profile.add(this, 1);
                 if (prefs.getBoolean("hasSession", false)) prefs.edit().putBoolean("hasSession_1", true).remove("hasSession").apply();
             }
@@ -259,12 +261,14 @@ public class MainActivity extends Activity {
             if (Profile.find(this, n) != null || !new Profile(n, "", 0).signedIn(this)) continue;
             if (runCapture(Profile.createScript(n)).contains("MC_OK")) Profile.add(this, n);
         }
+        for (Profile p : Profile.load(this)) Profile.own(this, p, false); // homes from before USERLAND
         int n = prefs.getInt("loginN", 0);
         if (n != 0 && !LoginService.isRunning()) {
             Profile p = Profile.find(this, n);
             if (p == null || !p.signedIn(this)) {
                 if (prefs.getBoolean("loginCreated", false)) {
                     runCapture(Profile.removeScript(n));
+                    Profile.forget(this, n);
                     Profile.remove(this, n);
                 }
                 prefs.edit().remove("loginN").remove("loginCreated").apply();
@@ -426,7 +430,7 @@ public class MainActivity extends Activity {
             if (p.signedIn(this)) runCaptureAs(p, "timeout 20 /usr/local/bin/codex logout >/dev/null 2>&1; true");
             String out = runCapture(Profile.removeScript(p.n));
             boolean gone = out.contains("MC_OK");
-            if (gone) Profile.remove(this, p.n);
+            if (gone) { Profile.forget(this, p.n); Profile.remove(this, p.n); }
             usageCache.remove(p.n);
             prefs.edit().remove("hasSession_" + p.n).apply();
             ui.post(() -> {
@@ -560,6 +564,7 @@ public class MainActivity extends Activity {
                 String out = runCapture(Profile.createScript(n));
                 if (!out.contains("MC_OK")) {
                     runCapture(Profile.removeScript(n));
+                    Profile.forget(this, n);
                     ui.post(() -> {
                         busyAccounts = false;
                         setStatus("Couldn't create a Linux user", false);
@@ -569,6 +574,7 @@ public class MainActivity extends Activity {
                     return;
                 }
                 p = Profile.add(this, n);
+                Profile.own(this, p, true);
                 created = true;
             }
             prefs.edit().putInt("loginN", p.n).putBoolean("loginCreated", created).apply();
@@ -619,6 +625,7 @@ public class MainActivity extends Activity {
         updateSignInGate();
         new Thread(() -> {
             runCapture(Profile.removeScript(n));
+            Profile.forget(this, n);
             Profile.remove(this, n);
             ui.post(() -> { busyAccounts = false; renderAccounts(); });
         }).start();
@@ -755,7 +762,7 @@ public class MainActivity extends Activity {
         title.setOnLongClickListener(v -> { openTerminal(); return true; });
         top.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         root.addView(top);
-        homeAccount = text(cur.user(), 14, DIM);
+        homeAccount = text(cur.user() + (Linux.enforcing() ? " · private home" : ""), 14, DIM);
         homeAccount.setPadding(0, dp(4), 0, dp(20));
         root.addView(homeAccount);
 

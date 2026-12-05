@@ -164,9 +164,10 @@ public class TerminalActivity extends Activity implements TerminalSessionClient,
     /** Debug shell as the selected account's Linux user (root when no account is selected). */
     private void startSession() {
         String files = getFilesDir().getAbsolutePath();
-        String proot = getApplicationInfo().nativeLibraryDir + "/libproot.so";
+        Linux.chooseProot(this); // fast after the first call in this process
         Profile p = Profile.find(this, getIntent().getIntExtra(EXTRA_PROFILE, 0));
         java.util.List<String> a = Linux.prootArgs(this, p, "xterm-256color");
+        String proot = a.get(0);
         a.add("/bin/sh");
         a.add("-l");
         String[] args = a.toArray(new String[0]);

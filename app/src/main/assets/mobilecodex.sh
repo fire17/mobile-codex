@@ -5,6 +5,8 @@ export TERM=xterm-256color
 export COLORTERM=truecolor
 export LANG=C.UTF-8
 cd "$HOME" 2>/dev/null
+# an account's files are private to it
+[ "$(id -u 2>/dev/null)" = 0 ] || umask 077
 
 if [ ! -x /usr/local/bin/codex ]; then
   echo "Installing newest Codex…"
