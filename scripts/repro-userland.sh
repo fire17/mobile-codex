@@ -101,6 +101,14 @@ t "real sessions dir" "mkdir -p sessions/2026/12/05 && touch sessions/2026/12/05
 t "tmp/arg0 dir 0700" "mkdir -p tmp/arg0-linux && chmod 700 tmp/arg0-linux";
 rm -rf $D; echo; echo "id: $(id)"; echo "umask: $(umask)"'
 
+echo "::group::harness sanity"
+echo "ptrace_scope: $(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo n/a)"
+sudo sysctl -w kernel.yama.ptrace_scope=0 >/dev/null 2>&1 || true
+SANE=$(pr 1 'id; touch /home/codex1/x && echo OK; rm -f /home/codex1/x')
+echo "$SANE"
+echo "$SANE" | grep -q "uid=10001" && echo "$SANE" | grep -q "^OK" || { echo "HARNESS INVALID"; exit 2; }
+echo "::endgroup::"
+
 echo "::group::(a) self-test as codex1"
 pr 1 "$SELFTEST" 2>&1 | tee "$OUT/selftest.txt"
 echo "::endgroup::"
@@ -122,6 +130,17 @@ pr 1 'cd $HOME/work && OPENAI_API_KEY=dummy-key CODEX_API_KEY=dummy-key timeout 
   > "$OUT/codex-exec-strace.txt" 2>&1
 echo "exit: $?"; tail -5 "$OUT/codex-exec-strace.txt"
 cp "$ROOT/tmp/mc-strace.txt" "$OUT/strace.txt" 2>/dev/null || echo "(no guest strace output)"
+echo "::endgroup::"
+
+echo "::group::(d) proot -v 3 trace of codex exec (proot's own syscall log)"
+PROOT_V=1
+vpr() { local saved="$PROOT"; PROOT_WRAP="-v 3"; pr "$@"; }
+"$PROOT" -v 3 --kill-on-exit --link2symlink -i 10001:10001 -L --sysvipc -r "$ROOT" -b /dev -b /proc -b /sys -b /proc/self/fd:/dev/fd -b "$ROOT/tmp:/dev/shm" \
+  -w /home/codex1/work /usr/bin/env -i HOME=/home/codex1 USER=codex1 LOGNAME=codex1 CODEX_HOME=/home/codex1/.codex TMPDIR=/home/codex1/.tmp \
+  TERM=dumb LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin NO_COLOR=1 OPENAI_API_KEY=dummy-key CODEX_API_KEY=dummy-key \
+  /bin/sh -c 'umask 077; timeout 90 /usr/local/bin/codex exec --skip-git-repo-check -s danger-full-access "say hi v" < /dev/null' > "$OUT/proot-v3.txt" 2>&1
+echo "exit: $?"
+grep -nE "EPERM|EACCES|= -1 |-13\b|-1\)" "$OUT/proot-v3.txt" | head -40
 echo "::endgroup::"
 
 echo "::group::EPERM / EACCES lines (guest strace) and in codex output"
