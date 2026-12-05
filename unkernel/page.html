@@ -17,7 +17,7 @@ window.runProbe = async (o) => {
   const R = await runProbe(U, {
     ...o,
     distro: base + 'build/alpine.erofs',
-    disks: [{ kind: 'http', url: base + 'build/codex.erofs', readOnly: true }, { kind: 'http', url: base + 'build/codex.ext4', readOnly: true }, { kind: 'http', url: base + 'build/codex-plain.erofs', readOnly: true }],
+    disks: [{ kind: 'http', url: base + 'build/codex.erofs', readOnly: true }, { kind: 'http', url: base + 'build/codex.ext4', readOnly: true }, { kind: 'http', url: base + 'build/codex-zstd.erofs', readOnly: true }],
     mark: async () => (await fetch('/__bytes', { cache: 'no-store' })).json(),
     log: (m) => { console.log(m); out.textContent += '\n' + m; },
   });

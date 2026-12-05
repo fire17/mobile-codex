@@ -68,11 +68,13 @@ jobs:
           zstd -d -q build/codex.zst -o build/codexroot/codex && chmod 755 build/codexroot/codex
           file build/codexroot/codex
           raw=$(stat -c %s build/codexroot/codex)
-          mkfs.erofs -zlz4hc -L codex build/codex.erofs build/codexroot >/dev/null
-          mkfs.erofs -L codexp build/codex-plain.erofs build/codexroot >/dev/null
+          # unkernel's kernel cannot read lz4 erofs (ENOMEM; see its guest/lib/image.sh): plain + zstd only
+          mkfs.erofs -L codex build/codex.erofs build/codexroot >/dev/null
+          mkfs.erofs -zzstd -C131072 -L codexz build/codex-zstd.erofs build/codexroot >/dev/null 2>build/zstd.err || { echo "no zstd erofs: $(cat build/zstd.err)"; cp build/codex.erofs build/codex-zstd.erofs; }
+          mkfs.erofs --version || true
           mb=$(( raw / 1048576 + 64 ))
           mke2fs -q -t ext4 -L codexx -d build/codexroot build/codex.ext4 "${mb}M"
-          echo "SIZES codex.zst=$(stat -c %s build/codex.zst) raw=$raw erofs_lz4hc=$(stat -c %s build/codex.erofs) erofs_plain=$(stat -c %s build/codex-plain.erofs) ext4=$(stat -c %s build/codex.ext4)" | tee build/SIZES
+          echo "SIZES codex.zst=$(stat -c %s build/codex.zst) raw=$raw erofs_plain=$(stat -c %s build/codex.erofs) erofs_zstd=$(stat -c %s build/codex-zstd.erofs) ext4=$(stat -c %s build/codex.ext4)" | tee build/SIZES
           echo "--- readelf"; readelf -hlW build/codexroot/codex | grep -vE '^\s*$' | head -40; readelf -nW build/codexroot/codex | head -20
 
       - name: Native sanity (qemu-user, not unkernel)
@@ -99,7 +101,7 @@ jobs:
         run: |
           flags=""
           node -e "process.exit(typeof WebAssembly.Suspending==='function'?0:1)" || flags="--experimental-wasm-jspi"
-          node $flags probe-node.mjs build/alpine.erofs build/codex.erofs build/codex.ext4 build/codex-plain.erofs "$WISP" ${{ github.event.inputs.mems || '512 384 256' }} 2>&1 | tee results-node.log
+          node $flags probe-node.mjs build/alpine.erofs build/codex.erofs build/codex.ext4 build/codex-zstd.erofs "$WISP" ${{ github.event.inputs.mems || '512 384 256' }} 2>&1 | tee results-node.log
 
       - name: Probe in headless ${{ matrix.lane }}
         if: matrix.lane != 'node'
