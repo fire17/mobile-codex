@@ -1,0 +1,121 @@
+name: unkernel-codex
+
+# Feasibility probe: the official Codex CLI (rust-v0.174.0, aarch64 musl) inside
+# unkernel (Linux 7.3 compiled to wasm, Alpine 3.24 aarch64 userland), under Node
+# and in headless WebKit + Chromium. Dummy API key only; no real credentials.
+# unkernel is pinned to an exact version + integrity. It is younger than the
+# 3-week dependency rule: waived for this CI prototype only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mems:
+        description: memoryMiB values to try (space separated; 512 runs every step)
+        default: "512 384 256"
+  push:
+    paths:
+      - .github/workflows/unkernel-codex.yml
+      - unkernel/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unkernel-codex
+  cancel-in-progress: true
+
+env:
+  UNKERNEL_VERSION: 0.3.0-261202-b033dc7
+  UNKERNEL_INTEGRITY: sha512-j09cYr6iNkv9sNRKbfXKmZx1JFe2E8VY4rOPB8pMw1zOg/vAIl6Mm51CRRfqr+xyhFYkZ8x6CuEvJQmzO9kfaw==
+  CODEX_URL: https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-aarch64-unknown-linux-musl.zst
+  CODEX_SHA256: e9efa398f0103eeb6146575f2840766e25da9a3fa6a968bd44c7cf6e69daa5c2
+  WISP: ws://127.0.0.1:5001/
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [node, webkit, chromium]
+    name: probe (${{ matrix.lane }})
+    defaults:
+      run:
+        working-directory: unkernel
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: '24.11.0' }
+
+      - name: unkernel (exact pin, integrity checked)
+        run: |
+          npm pack "unkernel@${UNKERNEL_VERSION}" --silent
+          tgz="unkernel-${UNKERNEL_VERSION}.tgz"
+          got="sha512-$(openssl dgst -sha512 -binary "$tgz" | base64 -w0)"
+          echo "integrity: $got"
+          [ "$got" = "$UNKERNEL_INTEGRITY" ] || { echo "INTEGRITY MISMATCH"; exit 1; }
+          npm install --no-audit --no-fund --before=2026-11-14 "./$tgz"
+          node -e "console.log('unkernel', require('./node_modules/unkernel/package.json').version)"
+          ls -l node_modules/unkernel/dist | head -30
+
+      - name: Official codex aarch64 musl binary (sha256 checked) -> erofs + ext4 images
+        run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y erofs-utils zstd file e2fsprogs >/dev/null
+          mkdir -p build/codexroot
+          curl -fsSL -o build/codex.zst "$CODEX_URL"
+          echo "$CODEX_SHA256  build/codex.zst" | sha256sum -c -
+          zstd -d -q build/codex.zst -o build/codexroot/codex && chmod 755 build/codexroot/codex
+          file build/codexroot/codex
+          raw=$(stat -c %s build/codexroot/codex)
+          mkfs.erofs -zlz4hc -L codex build/codex.erofs build/codexroot >/dev/null
+          mb=$(( raw / 1048576 + 64 ))
+          mke2fs -q -t ext4 -L codexx -d build/codexroot build/codex.ext4 "${mb}M"
+          echo "SIZES codex.zst=$(stat -c %s build/codex.zst) raw=$raw erofs_lz4hc=$(stat -c %s build/codex.erofs) ext4=$(stat -c %s build/codex.ext4)" | tee build/SIZES
+
+      - name: Alpine 3.24 aarch64 image (SDK fetchDistro, size + sha256 checked)
+        run: |
+          node fetch-distro.mjs build/alpine.erofs
+          sha256sum build/alpine.erofs | tee -a build/SIZES
+          node -e "console.log('jspi in node:', typeof WebAssembly.Suspending)"
+
+      - name: Local Wisp relay (wisp-js 0.5.2)
+        run: |
+          nohup npx wisp-js-server -H 127.0.0.1 -P 5001 -L WARN > wisp.log 2>&1 &
+          echo $! > wisp.pid
+          sleep 3
+
+      - name: Probe under Node
+        if: matrix.lane == 'node'
+        timeout-minutes: 120
+        run: |
+          flags=""
+          node -e "process.exit(typeof WebAssembly.Suspending==='function'?0:1)" || flags="--experimental-wasm-jspi"
+          node $flags probe-node.mjs build/alpine.erofs build/codex.erofs build/codex.ext4 "$WISP" ${{ github.event.inputs.mems || '512 384 256' }} 2>&1 | tee results-node.log
+
+      - name: Probe in headless ${{ matrix.lane }}
+        if: matrix.lane != 'node'
+        timeout-minutes: 120
+        run: |
+          npx playwright install --with-deps ${{ matrix.lane }} >/dev/null
+          nohup node serve.mjs . > serve.log 2>&1 &
+          echo $! > serve.pid
+          sleep 2
+          node probe-browser.mjs ${{ matrix.lane }} "$WISP" ${{ github.event.inputs.mems || '512 384 256' }} 2>&1 | tee results-${{ matrix.lane }}.log
+
+      - name: Summary
+        if: always()
+        run: |
+          { echo "## ${{ matrix.lane }}"; echo '```'; cat build/SIZES 2>/dev/null; grep -h '^SUMMARY' results-*.log 2>/dev/null; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          echo '--- wisp log tail'; tail -20 wisp.log 2>/dev/null || true
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: unkernel-codex-${{ matrix.lane }}
+          path: |
+            unkernel/results
+            unkernel/results-*.log
+            unkernel/build/SIZES
+            unkernel/wisp.log
+            unkernel/serve.log

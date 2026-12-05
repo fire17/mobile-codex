@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>unkernel codex probe</title>
+<pre id="out">loading</pre>
+<script type="module">
+import * as U from './node_modules/unkernel/dist/web.mjs';
+import { runProbe, summarize } from './probe-core.mjs';
+const out = document.getElementById('out');
+window.probeEnv = async () => ({
+  coi: self.crossOriginIsolated,
+  jspi: typeof WebAssembly.Suspending,
+  ua: navigator.userAgent,
+  support: await U.checkSupport().catch((e) => String(e)),
+});
+window.runProbe = async (o) => {
+  const base = location.origin + '/';
+  const R = await runProbe(U, {
+    ...o,
+    distro: base + 'build/alpine.erofs',
+    disks: [{ kind: 'http', url: base + 'build/codex.erofs', readOnly: true }, { kind: 'http', url: base + 'build/codex.ext4', readOnly: true }],
+    mark: async () => (await fetch('/__bytes', { cache: 'no-store' })).json(),
+    log: (m) => { console.log(m); out.textContent += '\n' + m; },
+  });
+  return { R, S: summarize(R) };
+};
+out.textContent = 'ready';
+window.probeReady = true;
+</script>
