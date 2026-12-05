@@ -1,6 +1,7 @@
 package dev.mobilecodex;
 
 import android.app.Activity;
+import android.app.NotificationManager;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -12,6 +13,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -65,6 +67,9 @@ public class MainActivity extends Activity {
     private volatile Process chatProc;
     private boolean urlOpened, loginStarted;
     private boolean chatStarted;
+    private boolean ready;
+    private LinearLayout notifyBox;
+    static final String EXTRA_SIGNED_IN = "signedIn";
 
     @Override
     protected void onCreate(Bundle b) {
@@ -72,6 +77,7 @@ public class MainActivity extends Activity {
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
         prefs = getSharedPreferences("mc", MODE_PRIVATE);
+        LoginService.ensureChannel(this); // triggers the Android 13+ notification prompt at first launch
         showWelcome();
         setup();
     }
@@ -151,6 +157,20 @@ public class MainActivity extends Activity {
         row.addView(status);
         root.addView(row);
 
+        notifyBox = new LinearLayout(this);
+        notifyBox.setOrientation(LinearLayout.VERTICAL);
+        notifyBox.setGravity(Gravity.CENTER);
+        notifyBox.setPadding(0, 0, 0, dp(16));
+        notifyBox.setVisibility(View.GONE);
+        TextView nt = text("Allow notifications so sign-in can finish in the background", 14, FG);
+        nt.setGravity(Gravity.CENTER);
+        nt.setPadding(0, 0, 0, dp(10));
+        notifyBox.addView(nt);
+        Button enable = pill("Enable", Color.rgb(48, 48, 48), FG);
+        enable.setOnClickListener(v -> openNotificationSettings());
+        notifyBox.addView(enable);
+        root.addView(notifyBox);
+
         signIn = pill("Sign in with ChatGPT", Color.WHITE, Color.BLACK);
         signIn.setEnabled(false);
         signIn.setAlpha(0.35f);
@@ -174,9 +194,31 @@ public class MainActivity extends Activity {
                 return;
             }
             setStatus("Ready", false);
-            signIn.setEnabled(true);
-            signIn.setAlpha(1f);
+            ready = true;
+            updateSignInGate();
         });
+    }
+
+    /** Sign in stays disabled until notifications are allowed (the foreground service needs its notification). */
+    private void updateSignInGate() {
+        if (signIn == null || chatStarted) return;
+        boolean ok = LoginService.notificationsEnabled(this);
+        notifyBox.setVisibility(ok || !ready ? View.GONE : View.VISIBLE);
+        boolean enabled = ready && ok && !LoginService.isRunning();
+        signIn.setEnabled(enabled);
+        signIn.setAlpha(enabled ? 1f : 0.35f);
+    }
+
+    private void openNotificationSettings() {
+        Intent i;
+        if (Build.VERSION.SDK_INT >= 26) {
+            i = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+        } else {
+            i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()));
+        }
+        try { startActivity(i); } catch (ActivityNotFoundException e) {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
+        }
     }
 
     // ------------------------------------------------------------ background setup
@@ -278,11 +320,15 @@ public class MainActivity extends Activity {
     }
 
     private void finishLogin(int exit, String error) {
+        if (exit == 0 && Linux.authFile(this).exists()) {
+            // Back to the front of our task: this closes the Custom Tab above us. onNewIntent moves to chat.
+            startActivity(LoginService.returnIntent(this));
+            return;
+        }
         if (checkSignedIn()) return;
         setStatus("Sign-in didn't finish. Please try again.", false);
         version.setText(error == null ? "" : error);
-        signIn.setEnabled(true);
-        signIn.setAlpha(1f);
+        updateSignInGate();
     }
 
     /** Existence check only; auth.json is never read. */
@@ -300,6 +346,15 @@ public class MainActivity extends Activity {
         super.onResume();
         if (LoginService.isRunning()) { LoginService.listener = loginListener; loginStarted = true; }
         if (loginStarted && status != null) checkSignedIn(); // back from the browser
+        ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).cancel(2);
+        updateSignInGate();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (status != null) checkSignedIn();
     }
 
     private void openUrlOnce(String url) {
@@ -343,6 +398,7 @@ public class MainActivity extends Activity {
     private void showChat() {
         if (chatStarted) return;
         chatStarted = true;
+        ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).cancel(2); // "Tap to return" no longer needed
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BG);

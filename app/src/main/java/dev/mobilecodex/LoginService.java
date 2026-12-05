@@ -3,6 +3,8 @@ package dev.mobilecodex;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
 import android.app.Service;
 import android.content.Intent;
 import android.os.Build;
@@ -43,6 +45,31 @@ public class LoginService extends Service {
 
     static boolean isRunning() { return running; }
 
+    /** Creating the first channel while an activity is in front makes Android 13+ ask for notification permission. */
+    static void ensureChannel(Context c) {
+        if (Build.VERSION.SDK_INT < 26) return;
+        NotificationManager nm = (NotificationManager) c.getSystemService(NOTIFICATION_SERVICE);
+        if (nm.getNotificationChannel(CHANNEL) == null)
+            nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Signing in", NotificationManager.IMPORTANCE_LOW));
+    }
+
+    static boolean notificationsEnabled(Context c) {
+        NotificationManager nm = (NotificationManager) c.getSystemService(NOTIFICATION_SERVICE);
+        if (!nm.areNotificationsEnabled()) return false;
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationChannel ch = nm.getNotificationChannel(CHANNEL);
+            return ch == null || ch.getImportance() != NotificationManager.IMPORTANCE_NONE;
+        }
+        return true;
+    }
+
+    /** Brings MainActivity back to the front of its task, which finishes the Custom Tab sitting above it. */
+    static Intent returnIntent(Context c) {
+        return new Intent(c, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(MainActivity.EXTRA_SIGNED_IN, true);
+    }
+
     @Override public IBinder onBind(Intent i) { return null; }
 
     @Override
@@ -66,8 +93,7 @@ public class LoginService extends Service {
     private Notification notification() {
         Notification.Builder b;
         if (Build.VERSION.SDK_INT >= 26) {
-            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-            nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Sign in", NotificationManager.IMPORTANCE_LOW));
+            ensureChannel(this);
             b = new Notification.Builder(this, CHANNEL);
         } else {
             b = new Notification.Builder(this);
@@ -115,10 +141,33 @@ public class LoginService extends Service {
         proc = null;
         running = false;
         Listener l = listener;
+        boolean ok = exit == 0 && Linux.authFile(this).exists();
+        if (ok) bringBack(l == null); // post the fallback first so the activity can cancel it when it returns
         if (l != null) l.onDone(exit, error == null ? null : shortError(error));
         if (wake != null && wake.isHeld()) wake.release();
         stopForeground(true);
         stopSelf();
+    }
+
+    /**
+     * Started while our foreground-service notification is still up. On Android 10+ this is allowed
+     * because our task (holding the Custom Tab) is the foreground task. If the start is blocked anyway,
+     * the user still gets a one-tap "Signed in" notification that does the same thing.
+     */
+    private void bringBack(boolean startHere) {
+        if (startHere) { // the activity is gone, so start it from here (NEW_TASK lands in our existing task)
+            try {
+                startActivity(returnIntent(this).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            } catch (Exception ignored) {}
+        }
+        try {
+            PendingIntent pi = PendingIntent.getActivity(this, 0, returnIntent(this),
+                    PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0));
+            Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            nm.notify(2, b.setContentTitle("Mobile Codex").setContentText("Signed in ✓ Tap to return")
+                    .setSmallIcon(android.R.drawable.ic_popup_sync).setAutoCancel(true).setContentIntent(pi).build());
+        } catch (Exception ignored) {}
     }
 
     private void url(String u) {
