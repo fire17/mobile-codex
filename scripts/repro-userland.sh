@@ -243,8 +243,8 @@ BYID=$(pr 1 "set -- /home/codex1/.codex/sessions '$SID'; $DISCOVER" | head -1 | 
 echo "newest: $NEWEST  session id: $SID  by id: $BYID"
 # TmuxEngine.ensureTail: exec tail -n +1 -F <path>, as the account, long-lived (killed here after 5 s)
 TAILED=$(pr 1 "timeout 5 tail -n +1 -F '$NEWEST' 2>/dev/null" | head -50)
-echo "$TAILED" | head -3 | cut -c1-200
-TLINES=$(echo "$TAILED" | grep -c '^{' || true)
+head -3 <<<"$TAILED" | cut -c1-200 || true
+TLINES=$(grep -c '^{' <<<"$TAILED" || true)
 echo "lines streamed: $TLINES"
 # appended lines arrive through the running tail (rollouts grow during a turn)
 ( sleep 2; pr 1 "echo '{\"type\":\"mc_probe\",\"payload\":{}}' >> '$NEWEST'" ) &
@@ -254,8 +254,9 @@ echo "followed: $FOLLOW"
 CROSS=$(pr 2 "timeout 3 tail -n +1 '$NEWEST' 2>&1 | head -2")
 echo "codex2 tailing codex1's rollout: $(echo "$CROSS" | cut -c1-160)"
 T1=fail; [ -n "$NEWEST" ] && [ -n "$SID" ] && [ "$BYID" = "$NEWEST" ] && T1=pass
-T2=fail; [ "${TLINES:-0}" -ge 1 ] && echo "$TAILED" | grep -q '"session_meta"' && echo "$FOLLOW" | grep -q mc_probe && T2=pass
-T3=fail; echo "$CROSS" | grep -q '"session_meta"' || { echo "$CROSS" | grep -qiE "denied|not permitted" && T3=pass; }
+# here-strings, not `echo | grep -q`: with pipefail an early grep exit makes echo's SIGPIPE fail the check
+T2=fail; [ "${TLINES:-0}" -ge 1 ] && grep -q '"session_meta"' <<<"$TAILED" && grep -q mc_probe <<<"$FOLLOW" && T2=pass
+T3=fail; grep -q '"session_meta"' <<<"$CROSS" || { grep -qiE "denied|not permitted" <<<"$CROSS" && T3=pass; }
 echo "T1 (codex1 discovers its rollout through proot, and again by session id): $T1"
 echo "T2 (tail -F as codex1 streams the rollout incl. session_meta and appended lines): $T2"
 echo "T3 (codex2 cannot tail codex1's rollout): $T3"
