@@ -100,7 +100,7 @@ public class LoginService extends Service {
         }
         return b.setContentTitle("Mobile Codex")
                 .setContentText("Signing in to ChatGPT…")
-                .setSmallIcon(android.R.drawable.ic_popup_sync)
+                .setSmallIcon(R.drawable.ic_stat_codex)
                 .setOngoing(true)
                 .build();
     }
@@ -166,7 +166,7 @@ public class LoginService extends Service {
             Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
             nm.notify(2, b.setContentTitle("Mobile Codex").setContentText("Signed in ✓ Tap to return")
-                    .setSmallIcon(android.R.drawable.ic_popup_sync).setAutoCancel(true).setContentIntent(pi).build());
+                    .setSmallIcon(R.drawable.ic_stat_codex).setAutoCancel(true).setContentIntent(pi).build());
         } catch (Exception ignored) {}
     }
 

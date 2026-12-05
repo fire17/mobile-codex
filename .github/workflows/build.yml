@@ -44,7 +44,7 @@ jobs:
           stat -c 'size=%s bytes' mobile-codex.apk
           sha256sum mobile-codex.apk
           "$ANDROID_HOME"/build-tools/$(ls "$ANDROID_HOME"/build-tools | sort -V | tail -1)/apksigner verify --print-certs mobile-codex.apk | grep -i 'SHA-256'
-          "$ANDROID_HOME"/build-tools/$(ls "$ANDROID_HOME"/build-tools | sort -V | tail -1)/aapt2 dump badging mobile-codex.apk | head -1
+          "$ANDROID_HOME"/build-tools/$(ls "$ANDROID_HOME"/build-tools | sort -V | tail -1)/aapt2 dump badging mobile-codex.apk | grep -E '^package:|^application-icon|^application:'
 
       - uses: actions/upload-artifact@v4
         with:
