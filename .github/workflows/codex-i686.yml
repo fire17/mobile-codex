@@ -14,7 +14,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: codex-i686
+  group: codex-i686-sizes
   cancel-in-progress: true
 
 env:
@@ -25,7 +25,16 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 175
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # base = upstream release profile (opt 3, thin LTO, 4 CGUs) + strip
+          - { variant: base,  opt: "3", lto: "thin", cgu: "4", panic: "unwind" }
+          - { variant: zfat,  opt: "z", lto: "fat",  cgu: "1", panic: "abort" }
+          - { variant: sfat,  opt: "s", lto: "fat",  cgu: "1", panic: "unwind" }
+    name: build (${{ matrix.variant }})
     steps:
       - name: Free disk space
         run: |
@@ -107,6 +116,9 @@ jobs:
           workspaces: codex/codex-rs -> target
           key: i686-musl-${{ env.CODEX_TAG }}
           cache-on-failure: true
+          # only the base leg reads/writes the shared cache (repo cache quota)
+          lookup-only: ${{ matrix.variant != 'base' }}
+          save-if: ${{ matrix.variant == 'base' }}
 
       - name: Build codex (release, i686 musl)
         working-directory: codex/codex-rs
@@ -117,6 +129,10 @@ jobs:
           # Smaller binary + less link memory/time: no debuginfo, strip symbols.
           CARGO_PROFILE_RELEASE_DEBUG: "false"
           CARGO_PROFILE_RELEASE_STRIP: "symbols"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ matrix.opt }}
+          CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.cgu }}
+          CARGO_PROFILE_RELEASE_PANIC: ${{ matrix.panic }}
           CARGO_TERM_COLOR: never
           # P5: vendored OpenSSL's CRYPTO_atomic_* call __atomic_is_lock_free,
           # which zig's compiler-rt lacks for i386 (link fails). This macro
@@ -143,7 +159,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/out"
           cp "$bin" "$RUNNER_TEMP/out/codex"
           {
-            echo "## i686 build"
+            echo "## i686 build (${{ matrix.variant }}: opt=${{ matrix.opt }} lto=${{ matrix.lto }} cgu=${{ matrix.cgu }} panic=${{ matrix.panic }})"
             echo "- cargo build: ${BUILD_SECONDS}s"
             echo "- file: \`$(file -b "$bin")\`"
             echo "- size: $(stat -c %s "$bin") bytes"
@@ -153,19 +169,42 @@ jobs:
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
-          name: codex-i686-unknown-linux-musl
+          name: codex-i686-${{ matrix.variant }}
           path: ${{ runner.temp }}/out/codex
           if-no-files-found: error
 
   test:
     needs: build
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [base, zfat, sfat]
+    name: test (${{ matrix.variant }})
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: codex-i686-unknown-linux-musl
+          name: codex-i686-${{ matrix.variant }}
           path: bin
+
+      - name: Size breakdown + compressed sizes
+        run: |
+          set -e
+          sudo apt-get install -y -qq zstd xz-utils binutils >/dev/null 2>&1 || true
+          b=bin/codex; v=${{ matrix.variant }}
+          raw=$(stat -c %s $b)
+          cp $b /tmp/c2 && strip --strip-all /tmp/c2 && stripped=$(stat -c %s /tmp/c2)
+          size -A $b | awk 'NR>2 && $2>1000000 {printf "%-22s %12d\n",$1,$2}' | tee sections.txt
+          debug=$(size -A $b | awk '$1 ~ /^\.debug/ {s+=$2} END{print s+0}')
+          xz -9e -k -c $b > codex-i686-unknown-linux-musl-$v.xz
+          zstd -19 -q -T0 -c $b > codex-i686-unknown-linux-musl-$v.zst
+          {
+            echo "SIZE variant=$v raw=$raw strip_all=$stripped debug_sections=$debug xz9e=$(stat -c %s codex-i686-unknown-linux-musl-$v.xz) zstd19=$(stat -c %s codex-i686-unknown-linux-musl-$v.zst)"
+            echo "SECTIONS (>1MB):"; cat sections.txt
+          } | tee sizes.txt
+          { echo "## sizes ($v)"; echo '```'; cat sizes.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Write in-container test script
         run: |
@@ -178,11 +217,14 @@ jobs:
           echo "== file"; file /usr/local/bin/codex
           echo "== size"; stat -c %s /usr/local/bin/codex
           export CODEX_HOME=/tmp/codexhome; mkdir -p "$CODEX_HOME"
-          echo "== codex --version"; codex --version; echo "rc=$?"
+          echo "== codex --version (time -v)"
+          /usr/bin/time -v codex --version > /tmp/ver.txt 2> /tmp/ver.time; echo "rc=$?"
+          cat /tmp/ver.txt
+          grep -E 'Maximum resident|Elapsed' /tmp/ver.time | sed 's/^/version: /'
           echo "== codex --help (time -v)"
           /usr/bin/time -v codex --help > /tmp/help.txt 2> /tmp/help.time; echo "rc=$?"
           head -30 /tmp/help.txt
-          grep -E 'Maximum resident|Elapsed' /tmp/help.time
+          grep -E 'Maximum resident|Elapsed' /tmp/help.time | sed 's/^/help: /'
           echo "== codex exec smoke (dummy key, expect auth failure)"
           DUMMY="dummy-not-a-real-key-$(date +%s)"
           export OPENAI_API_KEY="$DUMMY" CODEX_API_KEY="$DUMMY"
@@ -191,7 +233,7 @@ jobs:
           echo "rc=$?"
           echo "-- stdout"; tail -40 /tmp/exec.out
           echo "-- stderr (minus time -v)"; grep -v -E '^\s+(Command|User|System|Percent|Elapsed|Average|Maximum|Major|Minor|Voluntary|Involuntary|Swaps|File|Socket|Signals|Page|Exit)' /tmp/exec.err | tail -40
-          grep -E 'Maximum resident|Elapsed|Exit status' /tmp/exec.err
+          grep -E 'Maximum resident|Elapsed|Exit status' /tmp/exec.err | sed 's/^/exec: /'
           if grep -qiE '401|unauthorized|invalid_api_key|incorrect api key|authentication' /tmp/exec.out /tmp/exec.err; then
             echo "SMOKE: reached OpenAI over TLS and failed at auth (expected)"
           else
@@ -205,44 +247,64 @@ jobs:
           img=alpine:3.25
           docker pull --platform linux/386 "$img" || { img=alpine:latest; docker pull --platform linux/386 "$img"; }
           docker run --rm --platform linux/386 -v "$PWD/bin:/w" "$img" /w/smoke.sh 2>&1 | tee smoke.log
-          { echo '## i686 smoke test'; echo '```'; cat smoke.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          cat sizes.txt >> smoke.log
+          { echo '## i686 smoke test (${{ matrix.variant }})'; echo '```'; cat smoke.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           grep -q '^codex-cli ' smoke.log || { echo "--version did not run"; exit 1; }
+          mv smoke.log smoke-${{ matrix.variant }}.log
 
       - uses: actions/upload-artifact@v4
         with:
-          name: smoke-log
-          path: smoke.log
+          name: dist-${{ matrix.variant }}
+          path: |
+            smoke-${{ matrix.variant }}.log
+            codex-i686-unknown-linux-musl-${{ matrix.variant }}.xz
+            codex-i686-unknown-linux-musl-${{ matrix.variant }}.zst
 
   release:
     needs: test
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: codex-i686-unknown-linux-musl
+          name: codex-i686-base
           path: bin
       - uses: actions/download-artifact@v4
         with:
-          name: smoke-log
+          pattern: dist-*
+          merge-multiple: true
           path: .
       - name: Package and publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -e
+          ls -l
+          grep -q '^codex-cli ' smoke-base.log || { echo "base smoke test missing/failed; not releasing"; exit 1; }
           chmod +x bin/codex
           tar -C bin -czf codex-i686-unknown-linux-musl.tar.gz codex
-          sha256sum codex-i686-unknown-linux-musl.tar.gz > codex-i686-unknown-linux-musl.tar.gz.sha256
-          sha256sum bin/codex | sed 's# bin/# #' >> codex-i686-unknown-linux-musl.tar.gz.sha256
-          cat codex-i686-unknown-linux-musl.tar.gz.sha256
+          mv codex-i686-unknown-linux-musl-base.xz codex-i686-unknown-linux-musl.xz
+          files="codex-i686-unknown-linux-musl.tar.gz codex-i686-unknown-linux-musl.xz"
+          # size variants: publish their .xz only if their own smoke test passed
+          for v in zfat sfat; do
+            if [ -f smoke-$v.log ] && grep -q '^codex-cli ' smoke-$v.log && [ -f codex-i686-unknown-linux-musl-$v.xz ]; then
+              files="$files codex-i686-unknown-linux-musl-$v.xz"
+            fi
+          done
+          sha256sum $files > SHA256SUMS
+          sha256sum bin/codex | sed 's# bin/# #' >> SHA256SUMS
+          cat SHA256SUMS
+          files="$files SHA256SUMS"
           {
             echo "Unofficial build of OpenAI Codex CLI ${CODEX_TAG} for 32-bit x86 (i686-unknown-linux-musl), static."
             echo
-            echo "Built from the upstream tag with cargo-zigbuild (zig 0.14.0). Smoke test inside linux/386 Alpine:"
-            echo '```'; grep -E '^==|^rc=|codex-cli|Maximum resident|SMOKE|ELF' smoke.log; echo '```'
+            echo "Built from the upstream tag with cargo-zigbuild (zig 0.14.0). Smoke tests inside linux/386 Alpine:"
+            for f in smoke-*.log; do echo; echo "### ${f#smoke-}"; echo '```'; grep -E '^SIZE|^rc=|^codex-cli|Maximum resident|SMOKE|ELF' "$f"; echo '```'; done
+            echo
+            echo "Variants: base = upstream release profile (opt 3, thin LTO, 4 CGUs), stripped. zfat = opt z, fat LTO, 1 CGU, panic=abort. sfat = opt s, fat LTO, 1 CGU."
             echo "Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           } > notes.md
-          files="codex-i686-unknown-linux-musl.tar.gz codex-i686-unknown-linux-musl.tar.gz.sha256"
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" $files --clobber --repo "$GITHUB_REPOSITORY"
             gh release edit "$RELEASE_TAG" --notes-file notes.md --repo "$GITHUB_REPOSITORY"
