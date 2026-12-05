@@ -5,6 +5,7 @@ import android.app.NotificationManager;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -31,6 +32,9 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.text.DateFormat;
+import java.util.Date;
+import org.json.JSONObject;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -67,6 +71,15 @@ public class MainActivity extends Activity {
     private volatile Process chatProc;
     private boolean urlOpened, loginStarted;
     private boolean chatStarted;
+
+    // home screen (after sign-in); chat view is built once and kept so the conversation survives
+    private View homeRoot, chatRoot;
+    private boolean onHome;
+    private TextView homeAccount, homeVersion, homeTokens, homeUpdated;
+    private LinearLayout limitsBox;
+    private Button refresh;
+    private volatile boolean fetching;
+    private long sessionIn, sessionCached, sessionOut;
     private boolean ready;
     private LinearLayout notifyBox;
     static final String EXTRA_SIGNED_IN = "signedIn";
@@ -348,6 +361,7 @@ public class MainActivity extends Activity {
         if (loginStarted && status != null) checkSignedIn(); // back from the browser
         ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).cancel(2);
         updateSignInGate();
+        if (chatStarted && onHome) refreshUsage(); // auto-refresh when returning to home
     }
 
     @Override
@@ -395,20 +409,185 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------ chat
 
+    /** Signed in: build the (kept) chat view and land on the home screen. */
     private void showChat() {
         if (chatStarted) return;
         chatStarted = true;
         ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).cancel(2); // "Tap to return" no longer needed
+        buildChat();
+        showHome();
+    }
+
+    // ------------------------------------------------------------ home
+
+    private void showHome() {
+        if (homeRoot == null) homeRoot = buildHome();
+        setContentView(homeRoot);
+        onHome = true;
+        refreshUsage();
+    }
+
+    private void openChat() {
+        onHome = false;
+        setContentView(chatRoot);
+        scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (chatStarted && !onHome) { showHome(); return; }
+        super.onBackPressed();
+    }
+
+    private View buildHome() {
+        ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(BG);
+        sv.setFillViewport(true);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(24), dp(28), dp(24), dp(24));
+        sv.addView(root);
+
+        TextView title = text("Mobile Codex", 26, FG);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setOnLongClickListener(v -> { startActivity(new Intent(this, TerminalActivity.class)); return true; });
+        root.addView(title);
+        homeAccount = text("", 14, DIM);
+        homeAccount.setPadding(0, dp(4), 0, dp(20));
+        root.addView(homeAccount);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(round(BUBBLE_AI, dp(18)));
+        card.setPadding(dp(18), dp(16), dp(18), dp(16));
+        LinearLayout head = new LinearLayout(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView ut = text("Usage limits", 16, FG);
+        ut.setTypeface(Typeface.DEFAULT_BOLD);
+        head.addView(ut, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        refresh = pill("Refresh", Color.rgb(48, 48, 48), FG);
+        refresh.setTextSize(13);
+        refresh.setPadding(dp(14), dp(6), dp(14), dp(6));
+        refresh.setOnClickListener(v -> refreshUsage());
+        head.addView(refresh);
+        card.addView(head);
+        limitsBox = new LinearLayout(this);
+        limitsBox.setOrientation(LinearLayout.VERTICAL);
+        limitsBox.setPadding(0, dp(8), 0, 0);
+        card.addView(limitsBox);
+        homeUpdated = text("", 12, DIM);
+        homeUpdated.setPadding(0, dp(10), 0, 0);
+        card.addView(homeUpdated);
+        root.addView(card);
+
+        homeTokens = text("", 14, DIM);
+        homeTokens.setPadding(0, dp(18), 0, 0);
+        root.addView(homeTokens);
+        homeVersion = text("", 12, DIM);
+        homeVersion.setPadding(0, dp(6), 0, dp(28));
+        root.addView(homeVersion);
+
+        Button open = pill("Open chat", Color.WHITE, Color.BLACK);
+        open.setOnClickListener(v -> openChat());
+        root.addView(open, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        updateHomeStatic();
+        return sv;
+    }
+
+    private void updateHomeStatic() {
+        if (homeVersion == null) return;
+        String v = prefs.getString("codexVersion", "");
+        homeVersion.setText(v);
+        long total = sessionIn + sessionOut;
+        homeTokens.setText(total == 0 ? "Tokens this session: none yet"
+                : "Tokens this session: " + fmt(total) + "  (in " + fmt(sessionIn)
+                  + (sessionCached > 0 ? ", cached " + fmt(sessionCached) : "") + " · out " + fmt(sessionOut) + ")");
+    }
+
+    private static String fmt(long n) { return String.format(java.util.Locale.US, "%,d", n); }
+
+    private void refreshUsage() {
+        if (fetching || homeRoot == null) return;
+        fetching = true;
+        refresh.setEnabled(false);
+        refresh.setText("…");
+        homeUpdated.setText("Checking limits…");
+        new Thread(() -> {
+            Usage.Result r = Usage.fetch(this);
+            ui.post(() -> { fetching = false; showUsage(r); });
+        }).start();
+    }
+
+    private void showUsage(Usage.Result r) {
+        refresh.setEnabled(true);
+        refresh.setText("Refresh");
+        updateHomeStatic();
+        StringBuilder acct = new StringBuilder();
+        if (r.plan != null) acct.append(cap(r.plan)).append(" plan");
+        if (r.email != null) acct.append(acct.length() > 0 ? " · " : "").append(r.email); // shown on device only
+        if (r.credits != null) acct.append(acct.length() > 0 ? " · " : "").append("credits: ").append(r.credits);
+        if (acct.length() > 0) homeAccount.setText(acct);
+        if (r.primary == null && r.secondary == null) {
+            limitsBox.removeAllViews();
+            limitsBox.addView(text(r.error != null ? "Couldn't read limits: " + shorten(r.error) : "No limit data reported.", 14, DIM));
+        } else {
+            limitsBox.removeAllViews();
+            addWindow(r.primary, "5-hour");
+            addWindow(r.secondary, "Weekly");
+        }
+        homeUpdated.setText("As of " + DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date(r.fetchedAt)));
+    }
+
+    private void addWindow(Usage.Window w, String fallbackLabel) {
+        if (w == null) return;
+        String label = w.windowMins == 300 ? "5-hour" : w.windowMins == 10080 ? "Weekly"
+                : w.windowMins > 0 ? (w.windowMins % 1440 == 0 ? (w.windowMins / 1440) + "-day" : w.windowMins % 60 == 0 ? (w.windowMins / 60) + "-hour" : w.windowMins + "-min")
+                : fallbackLabel;
+        LinearLayout row = new LinearLayout(this);
+        row.setPadding(0, dp(12), 0, dp(4));
+        TextView l = text(label, 15, FG);
+        row.addView(l, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(text(w.usedPercent + "% used", 15, FG));
+        limitsBox.addView(row);
+        ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(100);
+        bar.setProgress(Math.max(0, Math.min(100, w.usedPercent)));
+        int c = w.usedPercent >= 90 ? Color.rgb(239, 83, 80) : w.usedPercent >= 70 ? Color.rgb(255, 183, 77) : Color.rgb(102, 187, 106);
+        bar.setProgressTintList(ColorStateList.valueOf(c));
+        bar.setProgressBackgroundTintList(ColorStateList.valueOf(Color.rgb(60, 60, 64)));
+        limitsBox.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8)));
+        if (w.resetsAt > 0) {
+            long mins = Math.max(0, (w.resetsAt * 1000 - System.currentTimeMillis()) / 60000);
+            String in = mins >= 1440 ? (mins / 1440) + " d " + ((mins % 1440) / 60) + " h" : (mins / 60) + " h " + (mins % 60) + " m";
+            TextView rt = text("resets in " + in, 12, DIM);
+            rt.setPadding(0, dp(4), 0, 0);
+            limitsBox.addView(rt);
+        }
+    }
+
+    private static String cap(String s) { return s.isEmpty() ? s : Character.toUpperCase(s.charAt(0)) + s.substring(1); }
+
+    private static String shorten(String s) { return s.length() > 120 ? s.substring(0, 120) + "…" : s; }
+
+    // ------------------------------------------------------------ chat view
+
+    private void buildChat() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BG);
 
+        LinearLayout top = new LinearLayout(this);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.setPadding(dp(6), dp(6), dp(6), dp(6));
+        TextView back = text("‹", 30, FG);
+        back.setPadding(dp(12), 0, dp(12), dp(4));
+        back.setOnClickListener(v -> showHome());
+        top.addView(back);
         TextView title = text("Mobile Codex", 18, FG);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setGravity(Gravity.CENTER);
-        title.setPadding(0, dp(14), 0, dp(10));
         title.setOnLongClickListener(v -> { startActivity(new Intent(this, TerminalActivity.class)); return true; });
-        root.addView(title);
+        top.addView(title);
+        root.addView(top);
 
         scroll = new ScrollView(this);
         messages = new LinearLayout(this);
@@ -438,7 +617,7 @@ public class MainActivity extends Activity {
         send.setOnClickListener(v -> onSend());
         root.addView(bar);
 
-        setContentView(root);
+        chatRoot = root;
         bubble("Hi! I'm Codex, running in Linux on this phone. Ask me anything.", false);
     }
 
@@ -471,7 +650,7 @@ public class MainActivity extends Activity {
         final boolean first = !prefs.getBoolean("hasSession", false);
         new Thread(() -> {
             String q = "'" + prompt.replace("'", "'\\''") + "'";
-            String flags = "--skip-git-repo-check -s danger-full-access -o /tmp/.mc-last";
+            String flags = "--json --skip-git-repo-check -s danger-full-access -o /tmp/.mc-last";
             String cmd = "mkdir -p /root/work && cd /root/work && rm -f /tmp/.mc-last && "
                     + (first ? "/usr/local/bin/codex exec " + flags + " " + q
                              : "/usr/local/bin/codex exec " + flags + " resume --last " + q
@@ -482,11 +661,26 @@ public class MainActivity extends Activity {
                 Process p = Linux.sh(this, cmd).start();
                 chatProc = p;
                 p.getOutputStream().close();
-                StringBuilder sb = new StringBuilder();
-                try (InputStream in = p.getInputStream()) {
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = in.read(buf)) > 0) sb.append(new String(buf, 0, n, StandardCharsets.UTF_8));
+                StringBuilder sb = new StringBuilder(); // non-JSON lines and error messages only
+                try (java.io.BufferedReader in = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = in.readLine()) != null) {
+                        String t = line.trim();
+                        if (!t.startsWith("{")) { sb.append(line).append('\n'); continue; }
+                        try {
+                            JSONObject ev = new JSONObject(t);
+                            String type = ev.optString("type");
+                            if ("turn.completed".equals(type)) {
+                                JSONObject u = ev.optJSONObject("usage");
+                                if (u != null) addTokens(u.optLong("input_tokens"), u.optLong("cached_input_tokens"), u.optLong("output_tokens"));
+                            } else if ("turn.failed".equals(type)) {
+                                JSONObject e = ev.optJSONObject("error");
+                                if (e != null) sb.append(e.optString("message")).append('\n');
+                            } else if ("error".equals(type)) {
+                                sb.append(ev.optString("message")).append('\n');
+                            }
+                        } catch (Exception ignored) {}
+                    }
                 }
                 code = p.waitFor();
                 out = Linux.stripAnsi(sb.toString());
@@ -506,6 +700,12 @@ public class MainActivity extends Activity {
                 scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
             });
         }).start();
+    }
+
+    private synchronized void addTokens(long in, long cached, long out) {
+        sessionIn += in;
+        sessionCached += cached;
+        sessionOut += out;
     }
 
     @Override
