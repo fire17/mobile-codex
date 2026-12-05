@@ -7,3 +7,5 @@ app/src/main/jniLibs/
 *.apk
 .idea/
 *.iml
+app/src/main/assets/debian-rootfs.tar.xz
+out/

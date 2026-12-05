@@ -45,17 +45,6 @@ public class MainActivity extends Activity {
     private static final int BUBBLE_ME = Color.rgb(48, 48, 48);
     private static final int BUBBLE_AI = Color.rgb(28, 28, 30);
 
-    private static final Pattern AUTH_URL = Pattern.compile("https://auth\\.openai\\.com/\\S+");
-    private static final Pattern ANY_URL = Pattern.compile("https://\\S+");
-    private static final Pattern USER_CODE = Pattern.compile("\\b[A-Z0-9]{4}-[A-Z0-9]{4,5}\\b");
-
-    static final String INSTALL_SCRIPT =
-            "set -e; mkdir -p /usr/local/bin /root/.codex /root/work; cd /tmp; "
-            + "wget -q -O c.tgz https://github.com/openai/codex/releases/latest/download/codex-aarch64-unknown-linux-musl.tar.gz; "
-            + "tar xzf c.tgz; mv -f codex-aarch64-unknown-linux-musl /usr/local/bin/codex; chmod 755 /usr/local/bin/codex; rm -f c.tgz; "
-            + "grep -qs '^sandbox_mode' /root/.codex/config.toml || "
-            + "{ echo 'sandbox_mode = \"danger-full-access\"'; cat /root/.codex/config.toml 2>/dev/null; } > /root/.codex/c.new && mv /root/.codex/c.new /root/.codex/config.toml; "
-            + "/usr/local/bin/codex --version";
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private SharedPreferences prefs;
@@ -64,8 +53,6 @@ public class MainActivity extends Activity {
     private TextView status, version;
     private ProgressBar spinner;
     private Button signIn;
-    private LinearLayout codeBox;
-    private TextView codeText;
 
     // chat screen
     private LinearLayout messages;
@@ -73,8 +60,7 @@ public class MainActivity extends Activity {
     private EditText input;
     private Button send;
 
-    private volatile Process loginProc, chatProc;
-    private boolean urlOpened;
+    private volatile Process chatProc;
     private boolean chatStarted;
 
     @Override
@@ -157,7 +143,7 @@ public class MainActivity extends Activity {
         row.setPadding(0, dp(36), 0, dp(20));
         spinner = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
         row.addView(spinner, new LinearLayout.LayoutParams(dp(18), dp(18)));
-        status = text("Preparing Linux…", 14, DIM);
+        status = text("Unpacking Linux…", 14, DIM);
         status.setPadding(dp(10), 0, 0, 0);
         row.addView(status);
         root.addView(row);
@@ -165,29 +151,9 @@ public class MainActivity extends Activity {
         signIn = pill("Sign in with ChatGPT", Color.WHITE, Color.BLACK);
         signIn.setEnabled(false);
         signIn.setAlpha(0.35f);
-        signIn.setOnClickListener(v -> startLogin(false));
+        signIn.setOnClickListener(v -> startLogin());
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         root.addView(signIn, lp);
-
-        codeBox = new LinearLayout(this);
-        codeBox.setOrientation(LinearLayout.VERTICAL);
-        codeBox.setGravity(Gravity.CENTER);
-        codeBox.setVisibility(View.GONE);
-        codeBox.setPadding(0, dp(24), 0, 0);
-        codeBox.addView(text("Enter this code in the browser:", 14, DIM));
-        codeText = text("", 34, FG);
-        codeText.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        codeText.setTextIsSelectable(true);
-        codeText.setPadding(0, dp(8), 0, dp(8));
-        codeBox.addView(codeText);
-        Button copy = pill("Copy code", Color.rgb(48, 48, 48), FG);
-        copy.setOnClickListener(v -> {
-            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("code", codeText.getText()));
-            Toast.makeText(this, "Code copied", Toast.LENGTH_SHORT).show();
-        });
-        codeBox.addView(copy);
-        root.addView(codeBox);
 
         version = text("", 12, DIM);
         version.setGravity(Gravity.CENTER);
@@ -214,7 +180,7 @@ public class MainActivity extends Activity {
 
     private void setup() {
         String cached = prefs.getString("codexVersion", null);
-        if (Bootstrap.isReady(this) && cached != null && Linux.codexBin(this).exists()) {
+        if (Bootstrap.isReady(this) && cached != null) {
             version.setText(cached);
             new Thread(() -> {
                 try { Bootstrap.prepareRuntime(this); } catch (IOException ignored) {}
@@ -223,32 +189,27 @@ public class MainActivity extends Activity {
             }).start();
             return;
         }
-        setStatus("Preparing Linux…", true);
+        setStatus("Unpacking Linux…", true);
         Bootstrap.run(this, new Bootstrap.Listener() {
-            @Override public void onProgress(String line) { setStatus("Preparing Linux… " + shortProgress(line), true); }
+            @Override public void onProgress(String line) { setStatus(line, true); }
             @Override public void onDone(boolean ok, String error) {
-                if (!ok) { fail("Linux setup failed: " + error); return; }
-                installCodex();
+                if (!ok) { fail("Linux setup failed."); return; }
+                checkCodex();
             }
         });
     }
 
-    private static String shortProgress(String line) {
-        Matcher m = Pattern.compile("(\\d+%|\\d+ files)").matcher(line);
-        return m.find() ? m.group(1) : "";
-    }
-
-    private void installCodex() {
-        setStatus("Installing Codex…", true);
+    private void checkCodex() {
+        setStatus("Starting Codex…", true);
         new Thread(() -> {
-            String out = runCapture(Linux.codexBin(this).exists() ? "/usr/local/bin/codex --version" : INSTALL_SCRIPT);
+            String out = runCapture("/usr/local/bin/codex --version");
             String v = lastLine(out);
             if (v != null && v.toLowerCase().contains("codex")) {
                 prefs.edit().putString("codexVersion", v).apply();
                 ui.post(() -> version.setText(v));
                 setReady();
             } else {
-                fail("Codex install failed:\n" + tail(out, 400));
+                fail("Codex did not start.");
             }
         }).start();
     }
@@ -290,101 +251,60 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------ sign in
 
-    private void startLogin(boolean deviceAuth) {
+    private boolean openedForThisRun;
+    private boolean polling;
+
+    private void startLogin() {
         signIn.setEnabled(false);
         signIn.setAlpha(0.35f);
-        urlOpened = false;
-        setStatus(deviceAuth ? "Starting device sign-in…" : "Opening sign-in…", true);
-        File marker = new File(Linux.rootfs(this), "tmp/.mc-open-url");
-        marker.delete();
-        new Thread(() -> {
-            int code = -1;
-            final StringBuilder log = new StringBuilder();
-            try {
-                Process p = Linux.sh(this, deviceAuth ? "exec /usr/local/bin/codex login --device-auth"
-                        : "exec /usr/local/bin/codex login").start();
-                loginProc = p;
-                p.getOutputStream().close();
-                if (!deviceAuth) {
-                    ui.postDelayed(() -> { // fallback if no URL shows up
-                        if (!urlOpened && loginProc == p) { p.destroy(); }
-                    }, 20000);
-                    pollMarker(marker, p);
-                }
-                BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
-                String line;
-                while ((line = r.readLine()) != null) {
-                    line = Linux.stripAnsi(line);
-                    log.append(line).append('\n');
-                    handleLoginLine(line, deviceAuth);
-                }
-                code = p.waitFor();
-            } catch (Exception e) {
-                log.append(e);
-            }
-            loginProc = null;
-            final int exit = code;
-            ui.post(() -> {
-                codeBox.setVisibility(View.GONE);
-                if (Linux.authFile(this).exists()) {
-                    setStatus("Signed in ✓", false);
-                    ui.postDelayed(this::showChat, 700);
-                } else if (!deviceAuth && !urlOpened) {
-                    startLogin(true);
-                } else {
-                    setStatus("Sign-in didn't finish (exit " + exit + "). Try again.", false);
-                    version.setText(tail(log.toString().trim(), 300));
-                    signIn.setEnabled(true);
-                    signIn.setAlpha(1f);
-                }
-            });
-        }).start();
+        openedForThisRun = false;
+        setStatus("Opening sign-in…", true);
+        Intent svc = new Intent(this, LoginService.class);
+        if (LoginService.running) LoginService.cancel();
+        ui.postDelayed(() -> {
+            if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(svc); else startService(svc);
+            startPolling();
+        }, LoginService.running ? 800 : 0);
     }
 
-    private void pollMarker(File marker, Process p) {
-        ui.postDelayed(new Runnable() {
-            @Override public void run() {
-                if (loginProc != p) return;
-                if (marker.exists()) {
-                    String url = readSmall(marker).trim();
-                    marker.delete();
-                    if (url.startsWith("https://")) openUrlOnce(url);
-                }
-                ui.postDelayed(this, 500);
-            }
-        }, 500);
+    private void startPolling() {
+        if (polling) return;
+        polling = true;
+        ui.postDelayed(loginPoll, 400);
     }
 
-    private void handleLoginLine(String line, boolean deviceAuth) {
-        if (deviceAuth) {
-            Matcher c = USER_CODE.matcher(line);
-            if (c.find()) {
-                String code = c.group();
-                ui.post(() -> {
-                    codeText.setText(code);
-                    codeBox.setVisibility(View.VISIBLE);
-                    setStatus("Waiting for you to approve in the browser…", true);
-                });
+    private final Runnable loginPoll = new Runnable() {
+        @Override public void run() {
+            boolean signedIn = Linux.authFile(MainActivity.this).exists();
+            if (signedIn && !LoginService.running) {
+                polling = false;
+                setStatus("Signed in ✓", false);
+                ui.postDelayed(MainActivity.this::showChat, 700);
+                return;
             }
-            Matcher u = ANY_URL.matcher(line);
-            if (u.find()) {
-                String url = trimUrl(u.group());
-                ui.postDelayed(() -> openUrlOnce(url), 600);
+            String u = LoginService.url;
+            if (u != null && !openedForThisRun) {
+                openedForThisRun = true;
+                setStatus("Finish signing in in the browser…", true);
+                openCustomTab(u);
             }
-        } else {
-            Matcher m = AUTH_URL.matcher(line);
-            if (m.find()) {
-                String url = trimUrl(m.group());
-                ui.post(() -> openUrlOnce(url));
+            if (!LoginService.running && LoginService.exitCode != null) {
+                polling = false;
+                setStatus("Sign-in didn't finish. Try again.", false);
+                signIn.setEnabled(true);
+                signIn.setAlpha(1f);
+                return;
             }
+            ui.postDelayed(this, 500);
         }
-    }
+    };
 
-    private void openUrlOnce(String url) {
-        if (urlOpened) return;
-        urlOpened = true;
-        setStatus("Finish signing in in the browser…", true);
-        openCustomTab(url);
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (signIn != null && !chatStarted && !polling && (LoginService.running || LoginService.exitCode != null)) {
+            startPolling();
+        }
     }
 
     private void openCustomTab(String url) {
@@ -466,7 +386,7 @@ public class MainActivity extends Activity {
         root.addView(bar);
 
         setContentView(root);
-        bubble("Hi! I'm Codex, running in Linux on this phone. Ask me anything.", false);
+        bubble("Hi! I'm Codex, running in Debian Linux on this phone. Ask me anything.", false);
     }
 
     private TextView bubble(String s, boolean mine) {
@@ -537,9 +457,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        Process p = loginProc;
-        if (p != null) p.destroy();
-        p = chatProc;
+        Process p = chatProc;
         if (p != null) p.destroy();
         super.onDestroy();
     }

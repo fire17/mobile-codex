@@ -17,21 +17,20 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.zip.GZIPInputStream;
 
-/** Minimal tar.gz extractor: ustar, GNU longname/longlink, pax path/linkpath, symlinks, hardlinks. */
-final class TarGz {
+/** Minimal streaming tar extractor: ustar, GNU longname/longlink, pax path/linkpath, symlinks, hardlinks. */
+final class Tar {
     interface Progress { void onEntry(int count, String name); }
 
-    private TarGz() {}
+    private Tar() {}
 
-    static void extract(File archive, File destDir, Progress progress) throws IOException {
+    /** Extracts an already-decompressed tar stream. */
+    static void extract(InputStream tarStream, File destDir, Progress progress) throws IOException {
         String destCanon = destDir.getCanonicalPath();
         List<String[]> pendingHardlinks = new ArrayList<>();
         byte[] header = new byte[512];
         int count = 0;
-        try (DataInputStream in = new DataInputStream(new BufferedInputStream(
-                new GZIPInputStream(new BufferedInputStream(new FileInputStream(archive), 65536), 65536), 65536))) {
+        try (DataInputStream in = new DataInputStream(new BufferedInputStream(tarStream, 65536))) {
             String longName = null, longLink = null, paxPath = null, paxLink = null;
             while (true) {
                 try {
@@ -72,12 +71,12 @@ final class TarGz {
                 File out = resolve(destDir, destCanon, name);
                 if (out == null) { skip(in, size); continue; }
                 count++;
-                if (progress != null && (count % 50 == 0)) progress.onEntry(count, name);
+                if (progress != null && (count % 200 == 0)) progress.onEntry(count, name);
 
                 switch (type) {
                     case '5':
                         mkdirs(out);
-                        chmod(out, (mode & 07777) | 0700);
+                        chmod(out, (mode & 0777) | 0700);
                         skip(in, size);
                         break;
                     case '2':
@@ -103,7 +102,7 @@ final class TarGz {
                             copyN(in, os, size);
                         }
                         skipPadding(in, size);
-                        chmod(out, (mode & 07777) | 0600);
+                        chmod(out, (mode & 0777) | 0600);
                         break;
                     default:
                         // char/block devices, fifos etc. are not needed under proot
@@ -118,12 +117,17 @@ final class TarGz {
             if (out == null || target == null || !target.exists()) continue;
             mkdirs(out.getParentFile());
             removeExisting(out);
+            try {
+                Os.link(target.getPath(), out.getPath());
+                continue;
+            } catch (ErrnoException ignored) {
+            }
             try (InputStream is = new FileInputStream(target); OutputStream os = new FileOutputStream(out)) {
                 byte[] buf = new byte[65536];
                 int n;
                 while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
             }
-            chmod(out, (Integer.parseInt(h[2]) & 07777) | 0600);
+            chmod(out, (Integer.parseInt(h[2]) & 0777) | 0600);
         }
     }
 

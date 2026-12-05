@@ -1,39 +1,46 @@
 package dev.mobilecodex;
 
 import android.content.Context;
+import android.content.res.AssetFileDescriptor;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
 import android.system.StructStat;
 
+import org.tukaani.xz.XZInputStream;
+
+import java.io.BufferedInputStream;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 
-/** First-run setup: download + verify + extract the Alpine minirootfs, then install helper scripts. */
+/** First-run setup: unpack the bundled Debian rootfs (assets/debian-rootfs.tar.xz). No network. */
 final class Bootstrap {
     interface Listener {
         void onProgress(String line);
         void onDone(boolean ok, String error);
     }
 
-    static final String ROOTFS_URL =
-            "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.0-aarch64.tar.gz";
-    static final long ROOTFS_SIZE = 4043683L;
-    static final String ROOTFS_SHA256 = "d5b86450b26f7c28fd3a9384615e5b7054d1fb16addcabd8444478598dfb7672";
-    static final int LAYOUT_VERSION = 1;
+    static final String ASSET = "debian-rootfs.tar.xz";
 
     private Bootstrap() {}
 
-    static File rootfs(Context c) { return new File(c.getFilesDir(), "rootfs"); }
-    static File marker(Context c) { return new File(c.getFilesDir(), ".rootfs-ready-v" + LAYOUT_VERSION); }
+    static File rootfs(Context c) { return new File(c.getFilesDir(), "debian"); }
+
+    /** Marker is tied to the app version so a new APK with a new rootfs re-unpacks. */
+    static File marker(Context c) {
+        long v;
+        try {
+            v = c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionCode;
+        } catch (Exception e) {
+            v = 0;
+        }
+        return new File(c.getFilesDir(), ".debian-ready-" + v);
+    }
 
     static boolean isReady(Context c) { return marker(c).exists(); }
 
@@ -66,27 +73,22 @@ final class Bootstrap {
         final Context c = ctx.getApplicationContext();
         new Thread(() -> {
             try {
-                File root = rootfs(c);
-                File archive = new File(c.getCacheDir(), "rootfs.tar.gz");
-                if (!marker(c).exists()) {
-                    if (!(archive.length() == ROOTFS_SIZE && sha256(archive).equals(ROOTFS_SHA256))) {
-                        download(archive, l);
-                    }
-                    l.onProgress("Verifying checksum…");
-                    String sum = sha256(archive);
-                    if (!sum.equals(ROOTFS_SHA256)) {
-                        archive.delete();
-                        throw new IOException("Checksum mismatch: " + sum);
-                    }
-                    l.onProgress("Extracting Alpine Linux…");
+                if (!isReady(c)) {
+                    File root = rootfs(c);
+                    l.onProgress("Unpacking Linux… 0%");
+                    // drop markers from older versions and any half-unpacked tree
+                    File[] olds = c.getFilesDir().listFiles();
+                    if (olds != null) for (File f : olds) if (f.getName().startsWith(".debian-ready-")) f.delete();
                     if (root.exists()) deleteRecursive(root);
+                    deleteRecursive(new File(c.getFilesDir(), "rootfs")); // old Alpine tree
                     mkdirs(root);
-                    TarGz.extract(archive, root, (n, name) -> l.onProgress("Extracting… " + n + " files"));
-                    writeConfig(c, root);
-                    archive.delete();
+                    long total = assetLength(c);
+                    try (CountingStream counted = new CountingStream(c.getAssets().open(ASSET), total, l);
+                         InputStream xz = new XZInputStream(new BufferedInputStream(counted, 1 << 16), -1)) {
+                        Tar.extract(xz, root, null);
+                    }
+                    writeConfig(root);
                     new FileOutputStream(marker(c)).close();
-                } else {
-                    writeConfig(c, root); // refresh helper scripts on update
                 }
                 prepareRuntime(c);
                 l.onDone(true, null);
@@ -96,72 +98,67 @@ final class Bootstrap {
         }, "bootstrap").start();
     }
 
-    private static void writeConfig(Context c, File root) throws IOException {
-        mkdirs(new File(root, "etc/profile.d"));
-        mkdirs(new File(root, "usr/local/bin"));
-        mkdirs(new File(root, "root"));
-        mkdirs(new File(root, "tmp"));
-        try { Os.chmod(new File(root, "tmp").getPath(), 01777); } catch (ErrnoException ignored) {}
-        writeString(new File(root, "etc/resolv.conf"), "nameserver 1.1.1.1\nnameserver 8.8.8.8\n");
-        writeString(new File(root, "etc/hosts"), "127.0.0.1 localhost\n::1 localhost\n");
-        copyAsset(c, "mc-open", new File(root, "usr/local/bin/mc-open"), 0755);
-        copyAsset(c, "mobilecodex.sh", new File(root, "etc/profile.d/mobilecodex.sh"), 0644);
-        File xdg = new File(root, "usr/local/bin/xdg-open");
-        try {
-            try { Os.remove(xdg.getPath()); } catch (ErrnoException ignored) {}
-            Os.symlink("mc-open", xdg.getPath());
-        } catch (ErrnoException e) {
-            throw new IOException("symlink xdg-open: " + e.getMessage());
+    private static long assetLength(Context c) {
+        try (AssetFileDescriptor fd = c.getAssets().openFd(ASSET)) {
+            return fd.getLength();
+        } catch (IOException e) {
+            return -1; // compressed asset: no length, show no percentage
         }
     }
 
-    private static void download(File dest, Listener l) throws IOException {
-        l.onProgress("Downloading Alpine Linux (4 MB)…");
-        HttpURLConnection conn = (HttpURLConnection) new URL(ROOTFS_URL).openConnection();
-        conn.setConnectTimeout(20000);
-        conn.setReadTimeout(30000);
-        conn.setInstanceFollowRedirects(true);
-        int code = conn.getResponseCode();
-        if (code != 200) throw new IOException("HTTP " + code + " for rootfs");
-        try (InputStream in = conn.getInputStream(); OutputStream out = new FileOutputStream(dest)) {
-            byte[] buf = new byte[65536];
-            long total = 0;
-            int lastPct = -1, n;
-            while ((n = in.read(buf)) > 0) {
-                out.write(buf, 0, n);
-                total += n;
-                int pct = (int) (total * 100 / ROOTFS_SIZE);
+    /** Reports percent of compressed bytes consumed. */
+    private static final class CountingStream extends FilterInputStream {
+        private final long total;
+        private final Listener l;
+        private long read;
+        private int lastPct = -1;
+
+        CountingStream(InputStream in, long total, Listener l) {
+            super(in);
+            this.total = total;
+            this.l = l;
+        }
+
+        private void count(long n) {
+            if (n <= 0) return;
+            read += n;
+            if (total > 0) {
+                int pct = (int) Math.min(99, read * 100 / total);
                 if (pct != lastPct) {
                     lastPct = pct;
-                    l.onProgress("Downloading Alpine Linux… " + Math.min(pct, 100) + "%");
+                    l.onProgress("Unpacking Linux… " + pct + "%");
                 }
             }
-        } finally {
-            conn.disconnect();
+        }
+
+        @Override public int read() throws IOException {
+            int b = super.read();
+            if (b >= 0) count(1);
+            return b;
+        }
+
+        @Override public int read(byte[] b, int off, int len) throws IOException {
+            int n = super.read(b, off, len);
+            count(n);
+            return n;
+        }
+
+        @Override public long skip(long n) throws IOException {
+            long s = super.skip(n);
+            count(s);
+            return s;
         }
     }
 
-    static String sha256(File f) throws IOException {
-        try (InputStream in = new FileInputStream(f)) {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] buf = new byte[65536];
-            int n;
-            while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
-            StringBuilder sb = new StringBuilder();
-            for (byte b : md.digest()) sb.append(String.format("%02x", b));
-            return sb.toString();
-        } catch (java.security.NoSuchAlgorithmException e) {
-            throw new IOException(e);
-        }
-    }
-
-    private static void copyAsset(Context c, String name, File dest, int mode) throws IOException {
-        try (InputStream in = c.getAssets().open(name); OutputStream out = new FileOutputStream(dest)) {
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-        }
-        try { Os.chmod(dest.getPath(), mode); } catch (ErrnoException ignored) {}
+    /** Android-side touches: DNS (docker export leaves these empty) and a writable tmp. */
+    private static void writeConfig(File root) throws IOException {
+        mkdirs(new File(root, "tmp"));
+        mkdirs(new File(root, "root/work"));
+        mkdirs(new File(root, "root/.config"));
+        try { Os.chmod(new File(root, "root").getPath(), 0700); } catch (ErrnoException ignored) {}
+        try { Os.chmod(new File(root, "tmp").getPath(), 01777); } catch (ErrnoException ignored) {}
+        writeString(new File(root, "etc/resolv.conf"), "nameserver 1.1.1.1\nnameserver 8.8.8.8\n");
+        writeString(new File(root, "etc/hosts"), "127.0.0.1 localhost mobile-codex\n::1 localhost\n");
     }
 
     private static void writeString(File f, String s) throws IOException {

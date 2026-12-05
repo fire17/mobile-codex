@@ -51,6 +51,11 @@ android {
         }
     }
 
+    // The bundled Debian rootfs is already xz-compressed; store it as-is.
+    androidResources {
+        noCompress += "xz"
+    }
+
     lint {
         checkReleaseBuilds = false
         abortOnError = false
@@ -59,4 +64,5 @@ android {
 
 dependencies {
     implementation("com.github.termux.termux-app:terminal-view:v0.118.0")
+    implementation("org.tukaani:xz:1.12")
 }

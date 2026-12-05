@@ -2,14 +2,70 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, debian]
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  rootfs:
+    # Native arm64 runner: builds the Debian userland that ships inside the APK.
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      codex_tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve newest Codex release
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/openai/codex/releases/latest -q .tag_name)
+          echo "codex release: $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Cache rootfs
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: out
+          key: mc-rootfs-v1-${{ hashFiles('rootfs/**', 'scripts/build-rootfs.sh') }}-${{ steps.tag.outputs.tag }}
+
+      - name: Build Debian rootfs
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          bash scripts/build-rootfs.sh out || DEBIAN_IMAGE=debian:bookworm-slim bash scripts/build-rootfs.sh out
+          size=$(stat -c %s out/debian-rootfs.tar.xz)
+          if [ "$size" -gt 157286400 ]; then
+            echo "with build-essential: $(cat out/sizes.txt | tr '\n' ' ')" | tee out/sizes-with-build-essential.txt
+            DROP_BUILD_ESSENTIAL=1 bash scripts/build-rootfs.sh out
+            echo "dropped build-essential" | tee -a out/sizes.txt
+          fi
+
+      - name: Rootfs report
+        run: |
+          cat out/sizes-with-build-essential.txt 2>/dev/null || true
+          cat out/sizes.txt
+          echo "codex: $(cat out/codex-version.txt)"
+          echo "packages installed: $(wc -l < out/dpkg-list.txt)"
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debian-rootfs
+          path: |
+            out/debian-rootfs.tar.xz
+            out/codex-version.txt
+            out/sizes*.txt
+            out/dpkg-list.txt
+          compression-level: 0
+          retention-days: 3
+
   apk:
+    needs: rootfs
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,6 +76,17 @@ jobs:
           java-version: "17"
 
       - uses: gradle/actions/setup-gradle@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: debian-rootfs
+          path: rootfs-out
+
+      - name: Inject rootfs into assets
+        run: |
+          mkdir -p app/src/main/assets
+          mv rootfs-out/debian-rootfs.tar.xz app/src/main/assets/
+          ls -l app/src/main/assets
 
       - name: Restore fixed signing key
         env:
@@ -45,15 +112,23 @@ jobs:
           sha256sum mobile-codex.apk
           "$ANDROID_HOME"/build-tools/$(ls "$ANDROID_HOME"/build-tools | sort -V | tail -1)/apksigner verify --print-certs mobile-codex.apk | grep -i 'SHA-256'
           "$ANDROID_HOME"/build-tools/$(ls "$ANDROID_HOME"/build-tools | sort -V | tail -1)/aapt2 dump badging mobile-codex.apk | head -1
+          unzip -lv mobile-codex.apk assets/debian-rootfs.tar.xz | tail -3
+          echo "codex baked in: $(cat rootfs-out/codex-version.txt)"
 
       - uses: actions/upload-artifact@v4
         with:
           name: mobile-codex
           path: mobile-codex.apk
+          compression-level: 0
 
       - name: Publish rolling release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create latest mobile-codex.apk --prerelease --title "Mobile Codex (latest build)" --notes "Rolling build of ${GITHUB_SHA}" \
-            || gh release upload latest mobile-codex.apk --clobber
+          if [ "$GITHUB_REF_NAME" = debian ]; then
+            tag=debian; title="Mobile Codex Debian (latest build)"
+          else
+            tag=latest; title="Mobile Codex (latest build)"
+          fi
+          gh release create "$tag" mobile-codex.apk --prerelease --target "$GITHUB_SHA" --title "$title" --notes "Rolling build of ${GITHUB_SHA}" \
+            || gh release upload "$tag" mobile-codex.apk --clobber

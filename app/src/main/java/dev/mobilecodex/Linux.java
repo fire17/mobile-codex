@@ -29,12 +29,14 @@ final class Linux {
                 nativeDir + "/libproot.so", "--kill-on-exit", "--link2symlink", "-0", "-L", "--sysvipc",
                 "-r", root,
                 "-b", "/dev", "-b", "/proc", "-b", "/sys", "-b", "/proc/self/fd:/dev/fd",
-                "-b", root + "/tmp:/dev/shm",
+                "-b", root + "/tmp:/dev/shm", "-b", "/dev/urandom:/dev/random",
                 "-w", "/root",
-                "/usr/bin/env", "-i", "HOME=/root", "TERM=dumb", "NO_COLOR=1", "LANG=C.UTF-8",
+                "/usr/bin/env", "-i", "HOME=/root", "USER=root", "LOGNAME=root", "SHELL=/bin/bash",
+                "TMPDIR=/tmp", "TERM=xterm-256color", "NO_COLOR=1", "LANG=C.UTF-8", "LC_ALL=C.UTF-8",
+                "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt", "SSL_CERT_DIR=/etc/ssl/certs",
                 "PATH=" + PATH, "BROWSER=/usr/local/bin/mc-open"));
         cmd.addAll(Arrays.asList(extraEnv));
-        cmd.add("/bin/sh");
+        cmd.add("/bin/bash");
         cmd.add("-c");
         cmd.add(script);
         ProcessBuilder pb = new ProcessBuilder(cmd);

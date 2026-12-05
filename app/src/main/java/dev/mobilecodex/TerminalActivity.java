@@ -169,11 +169,12 @@ public class TerminalActivity extends Activity implements TerminalSessionClient,
                 proot, "--kill-on-exit", "--link2symlink", "-0", "-L", "--sysvipc",
                 "-r", rootfs,
                 "-b", "/dev", "-b", "/proc", "-b", "/sys", "-b", "/proc/self/fd:/dev/fd",
-                "-b", rootfs + "/tmp:/dev/shm",
+                "-b", rootfs + "/tmp:/dev/shm", "-b", "/dev/urandom:/dev/random",
                 "-w", "/root",
                 "/usr/bin/env", "-i", "HOME=/root", "TERM=xterm-256color",
+                "USER=root", "LOGNAME=root", "SHELL=/bin/bash", "TMPDIR=/tmp", "LANG=C.UTF-8", "BROWSER=/usr/local/bin/mc-open",
                 "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                "/bin/sh", "-l"
+                "/bin/bash", "-l"
         };
         String[] env = {
                 "LD_LIBRARY_PATH=" + files + "/lib:" + nativeDir,
