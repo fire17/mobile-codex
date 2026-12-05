@@ -192,6 +192,7 @@ public class CodexService extends Service implements AppServer.Handler {
         wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "mobilecodex:turn");
         wake.setReferenceCounted(false);
         startForeground(3, notification());
+        Linux.loadStrict(this);
         exec = new ExecEngine(this);
         exec.refreshPast();
         // stage 2/3 state lives in Stages (process-wide); resume background preparation from the service too
@@ -205,6 +206,24 @@ public class CodexService extends Service implements AppServer.Handler {
     boolean tui(Conv c) { return isTui(eng(c)); }
     boolean tui(String threadId) { return tui(convs.get(threadId)); }
     boolean app(String threadId) { return app(convs.get(threadId)); }
+
+    /**
+     * Strict isolation changes which uid every process runs as, so running TUI sessions and the app-server are
+     * stopped first (in the old mode) and conversations restart on next use. Logins/homes are untouched.
+     */
+    void setIsolation(boolean on) {
+        if (on == Linux.strict) return;
+        for (TmuxEngine t : tmuxes.values()) t.stop();
+        tmuxes.clear();
+        if (server != null) { AppServer old = server; server = null; restarts = 99; old.stop(); }
+        exec.stopAll();
+        for (Conv c : new ArrayList<>(convs.values())) if (!"exec".equals(c.engine)) convs.remove(c.id);
+        Prefs.setStrictIsolation(this, on);
+        Linux.strict = on;
+        if (on) new Thread(() -> { for (Profile p : Profile.load(this)) Profile.own(this, p, true); }, "restamp").start();
+        refreshForeground();
+        changed(null);
+    }
 
     void changedAll() { changed(null); }
     void changedConv(String id) { changed(id); }

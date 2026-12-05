@@ -60,6 +60,15 @@ final class TmuxEngine {
         final List<String> pendingEcho = new ArrayList<>(); // local user bubbles not yet seen in the rollout
         final Map<String, String> callItem = new HashMap<>(); // call_id -> item id
         boolean deadReported;
+        long firstSendAt;           // watchdog: no rollout claimed within 20 s of the first send
+        long lastSendAt;            // watchdog: pane unchanged after a send
+        String paneAtSend;
+        boolean diagShown;
+        String lastExitText;        // restart-loop guard: identical failures in a row
+        int sameExitCount;
+        long stopAt;                // Stop: respawn if no turn end within 5 s
+        String paneTail = "";       // last captured screen (diagnostics + prompt detection)
+        String paneDeadStatus = "";
     }
 
     private final Map<String, Tail> tails = new java.util.concurrent.ConcurrentHashMap<>();
@@ -176,7 +185,7 @@ final class TmuxEngine {
         if (resumeArg != null) sb.append(" resume ").append(Linux.quote(resumeArg));
         // Simple: the bare binary's TUI would otherwise start the shared app-server daemon, which needs the complete
         // package ("this CLI has no complete local package"). Full Package runs from the package, so the daemon is allowed.
-        if (!full) sb.append(" --no-daemon");
+        if (!full || Linux.strict) sb.append(" --no-daemon");
         if (model != null) sb.append(" -m ").append(Linux.quote(model));
         if (effort != null) sb.append(" -c ").append(Linux.quote("model_reasoning_effort=\"" + effort + "\""));
         sb.append(" -s danger-full-access -a never");
@@ -252,6 +261,10 @@ final class TmuxEngine {
         t.pendingEcho.add(text.trim());
         c.state = "running";
         c.lastActivity = System.currentTimeMillis();
+        if (t.firstSendAt == 0) t.firstSendAt = c.lastActivity;
+        t.lastSendAt = c.lastActivity;
+        t.paneAtSend = t.paneTail;
+        t.diagShown = false;
         if (!eq(c.nextModel, t.appliedModel) && c.nextModel != null || !eq(c.nextEffort, t.appliedEffort) && c.nextEffort != null) {
             // Codex's /model is an interactive picker; restarting with -m/-c (resume keeps the conversation) is reliable.
             c.info("info", "Switching to " + (c.nextModel != null ? c.nextModel : "default model")
@@ -293,8 +306,29 @@ final class TmuxEngine {
         }, "tmux-send").start();
     }
 
+    /**
+     * Stop ALWAYS works: Escape (Codex's interrupt); if no turn end shows up within 5 s, the pane is respawned
+     * (resuming the session when its id is known), and the UI is set idle right away so Stop never sticks.
+     */
     void interrupt(CodexService.Conv c) {
+        Tail t = tail(c.id);
+        boolean wasRunning = "running".equals(c.state) || "starting".equals(c.state);
+        t.stopAt = wasRunning ? System.currentTimeMillis() : 0; // only a running turn needs the respawn fallback
+        t.pendingSends.clear();
         new Thread(() -> capture(TMUX + " send-keys -t " + sessionName(c.id) + " Escape")).start();
+        main.postDelayed(() -> {
+            if (t.stopAt == 0 || !svc.convs.containsKey(c.id)) return;
+            t.stopAt = 0;
+            c.info("info", "Codex didn't stop; restarting it.");
+            c.state = "starting";
+            launch(c, c.sessionId, t.appliedModel, t.appliedEffort);
+            svc.changedConv(c.id);
+            svc.changedAll();
+        }, 5000);
+        c.state = "idle";
+        svc.refreshForeground();
+        svc.changedConv(c.id);
+        svc.changedAll();
     }
 
     // ------------------------------------------------------------ polling: pane health + rollout tail
@@ -325,11 +359,7 @@ final class TmuxEngine {
                     if (f.length < 4 || !f[0].startsWith("mc-")) continue;
                     String id = f[0].substring(3);
                     // the pane tail is needed only to see readiness or why Codex died
-                    String pane = "";
-                    boolean wantPane = "1".equals(f[1]);
-                    Tail tt = tails.get(id);
-                    if (tt == null || !tt.ready) wantPane = true;
-                    if (wantPane) pane = capture(TMUX + " capture-pane -p -t " + f[0] + " -S -25 2>/dev/null");
+                    String pane = capture(TMUX + " capture-pane -p -t " + f[0] + " -S -25 2>/dev/null");
                     found.put(id, new String[]{f[1], f[2], f[3], pane});
                 }
                 main.post(() -> apply(found));
@@ -360,11 +390,28 @@ final class TmuxEngine {
             }
             Tail t = tail(id);
             String[] v = e.getValue();
+            t.paneTail = Linux.stripAnsi(v[3]);
+            t.paneDeadStatus = v[1];
             if ("1".equals(v[0])) { // Codex exited: show why once, then restart it (resume keeps the conversation)
+                String why = lastLines(t.paneTail, 6);
+                String key = v[1] + "|" + why;
+                t.sameExitCount = key.equals(t.lastExitText) ? t.sameExitCount + 1 : 1;
+                t.lastExitText = key;
                 if (!t.deadReported) {
                     t.deadReported = true;
-                    String why = lastLines(Linux.stripAnsi(v[3]), 6);
                     c.info("error", "Codex exited (status " + v[1] + ")" + (why.isEmpty() ? "" : ":\n" + why));
+                }
+                if (t.sameExitCount >= 2) { // deterministic failure: don't loop
+                    if (!"error".equals(c.state)) {
+                        c.state = "error";
+                        c.lastError = "Codex exits the same way every time";
+                        c.info("error", "Stopped restarting: Codex failed twice the same way. Long-press the title for the terminal, "
+                                + "send a message to retry, or start a new conversation with another engine (e.g. Exec).");
+                        svc.refreshForeground();
+                    }
+                    svc.changedConv(id);
+                    listChanged = true;
+                    continue;
                 }
                 if (t.restarts < MAX_RESTARTS) {
                     t.restarts++;
@@ -380,8 +427,10 @@ final class TmuxEngine {
                 listChanged = true;
                 continue;
             }
+            if (autoAnswer(c, t, t.paneTail)) { svc.changedConv(id); continue; }
+            if (t.stopAt != 0 && !"running".equals(c.state)) { /* turn ended or never ran */ }
             if (!t.ready) {
-                String pane = Linux.stripAnsi(v[3]);
+                String pane = t.paneTail;
                 if (pane.contains("Ask Codex") || pane.contains("for shortcuts") || pane.contains("› ") || now - t.since > 45000) {
                     t.ready = true;
                     if ("starting".equals(c.state)) c.state = t.pendingSends.isEmpty() ? "idle" : "running";
@@ -393,6 +442,7 @@ final class TmuxEngine {
                 }
             }
             if (readRollout(c, t)) { svc.changedConv(id); listChanged = true; }
+            if (watchdog(c, t, v, now)) { svc.changedConv(id); listChanged = true; }
         }
         // conversations whose tmux session is gone (killed outside the app)
         List<String> gone = new ArrayList<>();
@@ -403,6 +453,54 @@ final class TmuxEngine {
         }
         for (String g : gone) { svc.convs.remove(g); tails.remove(g); listChanged = true; }
         if (listChanged) { svc.refreshForeground(); svc.changedAll(); }
+    }
+
+    /**
+     * Codex's first-run / interstitial screens swallow pasted text. Answer the known ones:
+     * "Trust this folder?" (tui/src/onboarding/trust_directory.rs: Enter confirms the highlighted Trust choice),
+     * and update/notice prompts that are dismissed with Enter.
+     */
+    private boolean autoAnswer(CodexService.Conv c, Tail t, String pane) {
+        if (pane == null || pane.isEmpty()) return false;
+        String low = pane.toLowerCase();
+        String key = null;
+        String what = null;
+        if (low.contains("trust this folder") || low.contains("do you trust")) { key = "Enter"; what = "Trusted the work folder"; }
+        else if (low.contains("update available") && low.contains("skip")) { key = "Escape"; what = "Skipped the update notice"; }
+        else if (low.contains("press enter to continue")) { key = "Enter"; what = "Continued past a notice"; }
+        if (key == null) return false;
+        String k = key;
+        new Thread(() -> capture(TMUX + " send-keys -t " + sessionName(c.id) + " " + k)).start();
+        c.info("info", what + " for you.");
+        return true;
+    }
+
+    /** One diagnostic bubble when a send produces nothing (no rollout within 20 s, or the screen never changed). */
+    private boolean watchdog(CodexService.Conv c, Tail t, String[] v, long now) {
+        if (t.diagShown || t.firstSendAt == 0) return false;
+        boolean noRollout = t.rolloutPath == null && now - t.firstSendAt > 20000;
+        boolean frozen = t.lastSendAt > 0 && now - t.lastSendAt > 20000 && t.paneAtSend != null && t.paneAtSend.equals(t.paneTail)
+                && "running".equals(c.state);
+        if (!noRollout && !frozen) return false;
+        t.diagShown = true;
+        File dir = sessionsDir();
+        String listing = capture("d=\"${CODEX_HOME:-$HOME/.codex}/sessions\"; echo \"$d\"; "
+                + "find \"$d\" -name 'rollout-*.jsonl' 2>/dev/null | wc -l; ls -ld \"$d\" 2>&1 | head -1");
+        String low = t.paneTail.toLowerCase();
+        String suspect = low.contains("trust") ? "(a) a first-run prompt is on screen"
+                : low.contains("sign in") || low.contains("login") ? "(a) Codex is asking to sign in"
+                : noRollout && !t.paneTail.isEmpty() && (low.contains("working") || low.contains("esc to interrupt")) ? "(b) Codex is working but no session file was found where the app looks"
+                : noRollout ? "(b) no session file appeared (Codex may not have received the message)"
+                : "(c) the message did not reach Codex's input (paste/Enter)";
+        StringBuilder sb = new StringBuilder("Diagnostics — likely " + suspect + "\n");
+        sb.append("tmux: ").append(SOCK).append(" · session ").append(sessionName(c.id))
+                .append(" · pane dead=").append(v[0]).append(" status=").append(v[1].isEmpty() ? "-" : v[1]).append('\n');
+        sb.append("rollouts (as ").append(prof == null ? "root" : prof.user()).append("): ").append(listing.trim().replace('\n', ' ')).append('\n');
+        sb.append("app reads: ").append(dir.getAbsolutePath()).append(dir.exists() ? "" : " (not visible to the app)").append('\n');
+        sb.append("claimed: ").append(t.rolloutPath == null ? "none" : t.rolloutPath.substring(t.rolloutPath.lastIndexOf('/') + 1)).append('\n');
+        sb.append("screen:\n").append(lastLines(t.paneTail, 15));
+        c.info("error", sb.toString());
+        return true;
     }
 
     // ------------------------------------------------------------ rollout files
@@ -520,9 +618,11 @@ final class TmuxEngine {
             case "task_complete":
             case "turn_complete":
                 c.state = "idle";
+                t.stopAt = 0;
                 return true;
             case "turn_aborted":
                 c.state = "idle";
+                t.stopAt = 0;
                 c.info("info", "Stopped.");
                 return true;
             case "user_message": {

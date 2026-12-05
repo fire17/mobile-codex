@@ -24,6 +24,14 @@ final class Prefs {
         c.getSharedPreferences("mc", Context.MODE_PRIVATE).edit().putString("seng:" + sessionId, engine).apply();
     }
 
+    static boolean strictIsolation(Context c) {
+        return c.getSharedPreferences("mc", Context.MODE_PRIVATE).getBoolean("strictIsolation", false);
+    }
+
+    static void setStrictIsolation(Context c, boolean on) {
+        c.getSharedPreferences("mc", Context.MODE_PRIVATE).edit().putBoolean("strictIsolation", on).apply();
+    }
+
     static void setEngine(Context c, String e) {
         c.getSharedPreferences("mc", Context.MODE_PRIVATE).edit().putString("engine2", e).apply();
     }

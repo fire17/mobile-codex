@@ -31,17 +31,41 @@ final class Linux {
     private static volatile boolean chosen, enforcing;
 
     /** True when the USERLAND proot is in use, i.e. a 0700 home is really private from other accounts. */
-    static boolean enforcing() { return enforcing; }
+    static boolean enforcing() { return enforcing && strict; }
+
+    /**
+     * "Strict account isolation (experimental)", default OFF. OFF = every process runs as root (-0) in the
+     * known-good Termux proot; accounts stay separate by HOME/CODEX_HOME only. ON = USERLAND proot + -i uid:gid.
+     */
+    static volatile boolean strict;
+
+    static void loadStrict(Context c) { strict = Prefs.strictIsolation(c); }
+
+    /** Which proot binary a command line uses right now (diagnostics). */
+    static String prootName() { return strict ? proot : termuxOrDefault(); }
+
+    private static volatile String termux = null, termuxLoader = null;
+
+    private static String termuxOrDefault() { return termux != null ? termux : proot; }
+
+    /** Called before any proot launch: Termux proot detection is cheap and independent of the USERLAND probe. */
+    static void initTermux(Context c) {
+        if (termux != null) return;
+        String nativeDir = c.getApplicationInfo().nativeLibraryDir;
+        if (new File(nativeDir, "libproot-termux.so").exists()) { termux = "libproot-termux.so"; termuxLoader = "libproot-termux-loader.so"; }
+    }
 
     /**
      * Blocking, once per process, after the rootfs exists: runs a tiny command through the USERLAND proot and
      * falls back to the prebuilt Termux proot if that fails, so a bad build can never brick the app.
      */
     static synchronized void chooseProot(Context c) {
+        loadStrict(c);
         if (chosen) return;
         String nativeDir = c.getApplicationInfo().nativeLibraryDir;
         boolean haveUserland = new File(nativeDir, "libproot.so").exists() && new File(nativeDir, "libproot-loader.so").exists();
         boolean haveTermux = new File(nativeDir, "libproot-termux.so").exists();
+        if (haveTermux) { termux = "libproot-termux.so"; termuxLoader = "libproot-termux-loader.so"; }
         if (haveUserland && (!haveTermux || probe(c))) {
             enforcing = true;
         } else if (haveTermux) {
@@ -84,11 +108,13 @@ final class Linux {
 
     /** proot + /usr/bin/env -i with a clean environment, as profile p's user (or root when p is null). */
     static List<String> prootArgs(Context c, Profile p, String term) {
+        initTermux(c);
         String nativeDir = c.getApplicationInfo().nativeLibraryDir;
         String root = rootfs(c).getAbsolutePath();
         List<String> cmd = new ArrayList<>(Arrays.asList(
-                nativeDir + "/" + proot, "--kill-on-exit", "--link2symlink"));
-        if (p == null) cmd.add("-0");
+                nativeDir + "/" + prootName(), "--kill-on-exit", "--link2symlink"));
+        // non-strict (default): root in the Termux proot, the path that worked on device up to 0.18
+        if (p == null || !strict) cmd.add("-0");
         else { cmd.add("-i"); cmd.add(p.uid() + ":" + p.uid()); }
         cmd.addAll(Arrays.asList("-L", "--sysvipc",
                 "-r", root,
@@ -118,7 +144,7 @@ final class Linux {
         String nativeDir = c.getApplicationInfo().nativeLibraryDir;
         return new String[] {
                 "LD_LIBRARY_PATH=" + files + "/lib:" + nativeDir,
-                "PROOT_LOADER=" + nativeDir + "/" + loader,
+                "PROOT_LOADER=" + nativeDir + "/" + (strict || termuxLoader == null ? loader : termuxLoader),
                 "PROOT_TMP_DIR=" + files + "/tmp",
         };
     }

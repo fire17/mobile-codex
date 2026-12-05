@@ -110,6 +110,7 @@ public class MainActivity extends Activity implements CodexService.Listener, Sta
         prefs = getSharedPreferences("mc", MODE_PRIVATE);
         LoginService.ensureChannel(this); // triggers the Android 13+ notification prompt at first launch
         Stages.listeners.add(this);
+        Linux.loadStrict(this);
         showWelcome();
         setup();
     }
@@ -768,6 +769,7 @@ public class MainActivity extends Activity implements CodexService.Listener, Sta
         boolean changedAccount = cur == null || cur.n != p.n;
         cur = p;
         Linux.current = p; // every engine launch for new conversations runs as this account's Linux user
+        Stages.seedConfig(this, p); // trusted work folder, code mode off, full access (idempotent)
         if (changedAccount) homeRoot = null;
         chatStarted = true;
         CodexService.ensureStarted(this);
@@ -904,8 +906,12 @@ public class MainActivity extends Activity implements CodexService.Listener, Sta
         homeTokens.setPadding(0, dp(16), 0, 0);
         root.addView(homeTokens);
         homeVersion = text("", 12, DIM);
-        homeVersion.setPadding(0, dp(4), 0, dp(20));
+        homeVersion.setPadding(0, dp(4), 0, dp(4));
         root.addView(homeVersion);
+        TextView diag = text("Run diagnostics", 13, DIM);
+        diag.setPadding(0, dp(6), 0, dp(20));
+        diag.setOnClickListener(v -> runDiagnostics());
+        root.addView(diag);
         updateHomeStatic();
         return sv;
     }
@@ -1072,8 +1078,45 @@ public class MainActivity extends Activity implements CodexService.Listener, Sta
                 }).show();
     }
 
-    /** Settings: only the default engine for new conversations (switching never stops running ones). */
-    private void showSettings() { pickEngine(null); }
+    /** Settings: default engine, strict isolation, diagnostics. */
+    private void showSettings() {
+        String[] items = {
+                "Default engine for new conversations: " + CodexService.engineTag(Prefs.engine(this)),
+                "Strict account isolation (experimental): " + (Linux.strict ? "ON" : "OFF")
+                        + "\nON runs each account as its own Linux user; OFF runs as root with separate homes (more compatible).",
+                "Run diagnostics"};
+        new AlertDialog.Builder(this).setTitle("Settings").setItems(items, (d, w) -> {
+            if (w == 0) pickEngine(null);
+            else if (w == 1) {
+                boolean on = !Linux.strict;
+                new AlertDialog.Builder(this).setTitle(on ? "Turn strict isolation ON?" : "Turn strict isolation OFF?")
+                        .setMessage("Running Simple/Full/App Server conversations are stopped and restart on next use. Logins are kept.")
+                        .setPositiveButton(on ? "Turn on" : "Turn off", (d2, w2) -> {
+                            CodexService s = CodexService.get();
+                            if (s != null) s.setIsolation(on); else { Prefs.setStrictIsolation(this, on); Linux.strict = on; }
+                            renderSessions();
+                        }).setNegativeButton("Cancel", null).show();
+            } else runDiagnostics();
+        }).show();
+    }
+
+    private void runDiagnostics() {
+        Profile p = cur;
+        AlertDialog dlg = new AlertDialog.Builder(this).setTitle("Diagnostics").setMessage("Running…").setPositiveButton("Close", null).show();
+        new Thread(() -> {
+            String out = Stages.selfTest(this, p);
+            ui.post(() -> {
+                TextView t = text(out, 12, FG);
+                t.setTypeface(Typeface.MONOSPACE);
+                t.setTextIsSelectable(true);
+                t.setPadding(dp(18), dp(8), dp(18), dp(8));
+                ScrollView sv = new ScrollView(this);
+                sv.addView(t);
+                dlg.dismiss();
+                new AlertDialog.Builder(this).setTitle("Diagnostics").setView(sv).setPositiveButton("Close", null).show();
+            });
+        }, "selftest").start();
+    }
 
 
 
