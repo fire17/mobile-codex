@@ -118,7 +118,12 @@ jobs:
           CARGO_PROFILE_RELEASE_DEBUG: "false"
           CARGO_PROFILE_RELEASE_STRIP: "symbols"
           CARGO_TERM_COLOR: never
+          # P5: vendored OpenSSL's CRYPTO_atomic_* call __atomic_is_lock_free,
+          # which zig's compiler-rt lacks for i386 (link fails). This macro
+          # selects OpenSSL's own lock-based fallback (crypto/threads_pthread.c).
+          CFLAGS_i686_unknown_linux_musl: "-DBROKEN_CLANG_ATOMICS"
         run: |
+          echo "- P5 env CFLAGS_i686_unknown_linux_musl=-DBROKEN_CLANG_ATOMICS (OpenSSL atomics fallback; __atomic_is_lock_free undefined at link)" >> "$GITHUB_STEP_SUMMARY"
           set -o pipefail
           export STABLE_GIT_COMMIT="$(git rev-parse HEAD)"
           start=$(date +%s)
