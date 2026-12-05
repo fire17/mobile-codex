@@ -31,8 +31,11 @@ public class LoginService extends Service {
         void onDone(int exit, String error);
     }
 
+    static final String EXTRA_PROFILE = "profile";
+
     static volatile Listener listener;
     private static volatile boolean running;
+    private static volatile int profileN;
     private static volatile String lastUrl;
 
     private static final String CHANNEL = "login";
@@ -44,6 +47,11 @@ public class LoginService extends Service {
     private PowerManager.WakeLock wake;
 
     static boolean isRunning() { return running; }
+    /** The account (Linux user codex<N>) the running sign-in belongs to; 0 when idle. */
+    static int profileN() { return running ? profileN : 0; }
+
+    /** Asks a running sign-in to stop (cancel). */
+    static void cancel(Context c) { c.stopService(new Intent(c, LoginService.class)); }
 
     /** Creating the first channel while an activity is in front makes Android 13+ ask for notification permission. */
     static void ensureChannel(Context c) {
@@ -81,12 +89,15 @@ public class LoginService extends Service {
             if (u != null && l != null) l.onUrl(u);
             return START_NOT_STICKY;
         }
+        Profile p = intent == null ? null : Profile.find(this, intent.getIntExtra(EXTRA_PROFILE, 0));
+        if (p == null) { stopForeground(true); stopSelf(); return START_NOT_STICKY; }
         running = true;
+        profileN = p.n;
         lastUrl = null;
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "mobilecodex:login");
         wake.acquire(15 * 60 * 1000L);
-        new Thread(this::runLogin, "codex-login").start();
+        new Thread(() -> runLogin(p), "codex-login").start();
         return START_NOT_STICKY;
     }
 
@@ -105,13 +116,13 @@ public class LoginService extends Service {
                 .build();
     }
 
-    private void runLogin() {
+    private void runLogin(Profile profile) {
         File marker = new File(Linux.rootfs(this), "tmp/.mc-open-url");
         marker.delete();
         int exit = -1;
         String error = null;
         try {
-            Process p = Linux.sh(this, "exec /usr/local/bin/codex login").start();
+            Process p = Linux.codexProcess(this, profile, "login").start(); // as codex<N>, CODEX_HOME=/home/codex<N>/.codex
             proc = p;
             p.getOutputStream().close();
             Thread poll = new Thread(() -> { // BROWSER=mc-open writes the URL here
@@ -141,7 +152,7 @@ public class LoginService extends Service {
         proc = null;
         running = false;
         Listener l = listener;
-        boolean ok = exit == 0 && Linux.authFile(this).exists();
+        boolean ok = exit == 0 && profile.signedIn(this);
         if (ok) bringBack(l == null); // post the fallback first so the activity can cancel it when it returns
         if (l != null) l.onDone(exit, error == null ? null : shortError(error));
         if (wake != null && wake.isHeld()) wake.release();

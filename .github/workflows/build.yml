@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, accounts]
   workflow_dispatch:
 
 permissions:
@@ -55,5 +55,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create latest mobile-codex.apk --prerelease --title "Mobile Codex (latest build)" --notes "Rolling build of ${GITHUB_SHA}" \
-            || gh release upload latest mobile-codex.apk --clobber
+          # main publishes the rolling "latest" release; any other branch gets its own preview release named after it
+          if [ "$GITHUB_REF_NAME" = main ]; then
+            TAG=latest; TITLE="Mobile Codex (latest build)"
+          else
+            TAG="$GITHUB_REF_NAME"; TITLE="Mobile Codex ($GITHUB_REF_NAME preview)"
+          fi
+          gh release create "$TAG" mobile-codex.apk --prerelease --target "$GITHUB_SHA" --title "$TITLE" --notes "Rolling build of ${GITHUB_SHA}" \
+            || gh release upload "$TAG" mobile-codex.apk --clobber

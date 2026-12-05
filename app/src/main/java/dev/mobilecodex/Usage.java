@@ -29,12 +29,22 @@ final class Usage {
 
     private Usage() {}
 
-    static Result fetch(Context c) {
+    /** Runs `codex app-server` as the profile's own Linux user, so it reads that account's CODEX_HOME. */
+    static Result fetch(Context c, Profile profile) {
         Result r = new Result();
         r.fetchedAt = System.currentTimeMillis();
         Process p = null;
         try {
-            p = Linux.sh(c, "exec /usr/local/bin/codex app-server 2>/dev/null").start();
+            ProcessBuilder pb = Linux.codexProcess(c, profile, "app-server");
+            pb.redirectErrorStream(false); // keep stderr out of the JSON-RPC stream
+            p = pb.start();
+            final java.io.InputStream err = p.getErrorStream();
+            Thread drain = new Thread(() -> {
+                byte[] b = new byte[4096];
+                try { while (err.read(b) > 0) { /* discard */ } } catch (Exception ignored) {}
+            });
+            drain.setDaemon(true);
+            drain.start();
             OutputStream out = p.getOutputStream();
             send(out, "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"mobile_codex\",\"title\":\"Mobile Codex\",\"version\":\"1\"}}}");
             final Process proc = p;
