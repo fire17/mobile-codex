@@ -1,0 +1,3 @@
+#!/bin/sh
+# Hands a URL to the Mobile Codex app, which opens it in its in-app browser.
+printf '%s' "$1" > /tmp/.mc-open-url
