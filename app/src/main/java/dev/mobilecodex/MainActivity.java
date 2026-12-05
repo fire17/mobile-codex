@@ -179,9 +179,12 @@ public class MainActivity extends Activity implements CodexService.Listener {
         root.setPadding(dp(32), dp(32), dp(32), dp(32));
         sv.addView(root);
 
-        TextView logo = text("◎", 56, FG);
-        logo.setGravity(Gravity.CENTER);
-        root.addView(logo);
+        // the same vector as the launcher icon foreground: identical and crisp at any density
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.ic_launcher_foreground);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(104), dp(104));
+        llp.gravity = Gravity.CENTER_HORIZONTAL;
+        root.addView(logo, llp);
 
         TextView title = text("Mobile Codex", 30, FG);
         title.setTypeface(Typeface.DEFAULT_BOLD);
