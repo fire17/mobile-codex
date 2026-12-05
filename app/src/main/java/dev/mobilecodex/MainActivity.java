@@ -7,6 +7,7 @@ import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -23,6 +24,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -100,6 +102,9 @@ public class MainActivity extends Activity {
     private final Map<Integer, Usage.Result> usageCache = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<Integer, TextView> cardName = new HashMap<>(), cardMeta = new HashMap<>();
     private final Map<Integer, LinearLayout> cardBars = new HashMap<>();
+    private final Map<Integer, ImageView> cardPic = new HashMap<>();
+    private ImageView homePic;
+    private volatile boolean picsFetching;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -313,6 +318,7 @@ public class MainActivity extends Activity {
         cardName.clear();
         cardMeta.clear();
         cardBars.clear();
+        cardPic.clear();
         List<Profile> ps = Profile.load(this);
         if (subtitle != null) subtitle.setText(ps.isEmpty() ? "Codex, running on your phone." : "Your accounts");
         for (Profile p : ps) {
@@ -328,6 +334,44 @@ public class MainActivity extends Activity {
         }
         updateSignInGate();
         fetchCards(ps);
+        fetchPics(ps);
+    }
+
+    // ------------------------------------------------------------ account pictures
+
+    /** Initials right away; the photo replaces them when (and if) it arrives. */
+    private void showPic(ImageView v, Profile p, int px) {
+        Avatar.Info i = Avatar.cached(p.n);
+        String email = i != null && i.email != null ? i.email : p.label;
+        v.setImageBitmap(Avatar.initials(email, i == null ? null : i.userId, p.displayLabel(), px));
+        if (i == null || i.imageUrl == null) return;
+        new Thread(() -> {
+            Bitmap b = Avatar.photo(this, p.n, i.imageUrl);
+            if (b != null) {
+                Bitmap round = Avatar.circle(b, px);
+                ui.post(() -> v.setImageBitmap(round));
+            }
+        }, "avatar").start();
+    }
+
+    /** Off the UI thread and separate from the usage bars: accountSession/list can take up to 30 s. */
+    private void fetchPics(List<Profile> ps) {
+        if (picsFetching) return;
+        picsFetching = true;
+        new Thread(() -> {
+            for (Profile p : ps) {
+                if (!p.signedIn(this)) continue;
+                Avatar.Info before = Avatar.cached(p.n);
+                Avatar.Info i = Avatar.fetchInfo(this, p);
+                if (i == before) continue;
+                ui.post(() -> {
+                    ImageView v = cardPic.get(p.n);
+                    if (v != null && onAccounts) showPic(v, p, dp(40));
+                    if (homePic != null && cur != null && cur.n == p.n) showPic(homePic, p, dp(36));
+                });
+            }
+            picsFetching = false;
+        }, "pics").start();
     }
 
     private View card(Profile p) {
@@ -335,13 +379,26 @@ public class MainActivity extends Activity {
         c.setOrientation(LinearLayout.VERTICAL);
         c.setBackground(round(BUBBLE_AI, dp(18)));
         c.setPadding(dp(18), dp(14), dp(18), dp(14));
+        LinearLayout head = new LinearLayout(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView pic = new ImageView(this);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        plp.rightMargin = dp(12);
+        head.addView(pic, plp);
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        head.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        c.addView(head);
         TextView name = text(p.displayLabel(), 16, FG);
         name.setTypeface(Typeface.DEFAULT_BOLD);
-        c.addView(name);
+        name.setSingleLine(true);
+        texts.addView(name);
         boolean in = p.signedIn(this);
         TextView meta = text(in ? "Checking…" : "Signed out · tap to sign in", 13, DIM);
         meta.setPadding(0, dp(2), 0, 0);
-        c.addView(meta);
+        texts.addView(meta);
+        cardPic.put(p.n, pic);
+        showPic(pic, p, dp(40));
         LinearLayout bars = new LinearLayout(this);
         bars.setOrientation(LinearLayout.VERTICAL);
         c.addView(bars);
@@ -430,7 +487,7 @@ public class MainActivity extends Activity {
             if (p.signedIn(this)) runCaptureAs(p, "timeout 20 /usr/local/bin/codex logout >/dev/null 2>&1; true");
             String out = runCapture(Profile.removeScript(p.n));
             boolean gone = out.contains("MC_OK");
-            if (gone) { Profile.forget(this, p.n); Profile.remove(this, p.n); }
+            if (gone) { Profile.forget(this, p.n); Avatar.forget(this, p.n); Profile.remove(this, p.n); }
             usageCache.remove(p.n);
             prefs.edit().remove("hasSession_" + p.n).apply();
             ui.post(() -> {
@@ -756,6 +813,11 @@ public class MainActivity extends Activity {
         back.setPadding(0, 0, dp(14), dp(4));
         back.setOnClickListener(v -> showAccounts());
         top.addView(back);
+        homePic = new ImageView(this);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        hlp.rightMargin = dp(12);
+        top.addView(homePic, hlp);
+        showPic(homePic, cur, dp(36));
         TextView title = text(cur.displayLabel(), 22, FG);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setSingleLine(true);
