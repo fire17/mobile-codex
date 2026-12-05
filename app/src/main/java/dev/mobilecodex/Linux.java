@@ -52,5 +52,31 @@ final class Linux {
         return pb;
     }
 
+    /** Codex's working directory (cwd for app-server threads and shell helpers). */
+    static final String WORK_DIR = "/root/work";
+
+    /**
+     * THE single place that launches the codex binary: env, user flags and cwd for every codex process
+     * (sign-in, app-server, usage). Multi-account work swaps the user/home here only.
+     */
+    static ProcessBuilder codexProcess(Context c, String... args) {
+        return codexProcess(c, false, args);
+    }
+
+    /** @param quietStderr drop stderr so JSON-RPC stdout lines are never interleaved with log output */
+    static ProcessBuilder codexProcess(Context c, boolean quietStderr, String... args) {
+        StringBuilder sb = new StringBuilder("exec /usr/local/bin/codex");
+        for (String a : args) sb.append(' ').append(quote(a));
+        if (quietStderr) sb.append(" 2>/dev/null");
+        return userShell(c, sb.toString());
+    }
+
+    /** A shell as the Codex user, in the work dir (used by codex itself and by /diff, /mention). */
+    static ProcessBuilder userShell(Context c, String script) {
+        return sh(c, "mkdir -p " + WORK_DIR + " && cd " + WORK_DIR + " && " + script);
+    }
+
+    static String quote(String s) { return "'" + s.replace("'", "'\\''") + "'"; }
+
     static String stripAnsi(String s) { return ANSI.matcher(s).replaceAll(""); }
 }

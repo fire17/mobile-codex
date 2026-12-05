@@ -34,7 +34,7 @@ final class Usage {
         r.fetchedAt = System.currentTimeMillis();
         Process p = null;
         try {
-            p = Linux.sh(c, "exec /usr/local/bin/codex app-server 2>/dev/null").start();
+            p = Linux.codexProcess(c, true, "app-server").start();
             OutputStream out = p.getOutputStream();
             send(out, "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"mobile_codex\",\"title\":\"Mobile Codex\",\"version\":\"1\"}}}");
             final Process proc = p;
@@ -92,6 +92,23 @@ final class Usage {
             if (p != null) p.destroy();
         }
         return r;
+    }
+
+    /** One-line text summary, e.g. "5h 12% (resets in 3 h 2 m) · weekly 40%". */
+    static String describe(Result r) {
+        if (r.primary == null && r.secondary == null) return r.error != null ? "unavailable (" + r.error + ")" : "none reported";
+        StringBuilder sb = new StringBuilder();
+        for (Window w : new Window[]{r.primary, r.secondary}) {
+            if (w == null) continue;
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append(w.windowMins == 300 ? "5h" : w.windowMins == 10080 ? "weekly" : w.windowMins + "min").append(' ').append(w.usedPercent).append('%');
+            if (w.resetsAt > 0) {
+                long m = Math.max(0, (w.resetsAt * 1000 - System.currentTimeMillis()) / 60000);
+                sb.append(" (resets in ").append(m >= 1440 ? (m / 1440) + " d " + ((m % 1440) / 60) + " h" : (m / 60) + " h " + (m % 60) + " m").append(')');
+            }
+        }
+        if (r.plan != null) sb.append(" · ").append(r.plan);
+        return sb.toString();
     }
 
     private static void send(OutputStream out, String json) throws java.io.IOException {

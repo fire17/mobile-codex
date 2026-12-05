@@ -26,6 +26,7 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -39,7 +40,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** Native front screen: background Linux + Codex setup, ChatGPT sign-in, then a minimal chat. */
-public class MainActivity extends Activity {
+public class MainActivity extends Activity implements CodexService.Listener {
     private static final int BG = Color.rgb(13, 13, 13);
     private static final int FG = Color.rgb(236, 236, 236);
     private static final int DIM = Color.rgb(142, 142, 160);
@@ -62,24 +63,18 @@ public class MainActivity extends Activity {
     private ProgressBar spinner;
     private Button signIn;
 
-    // chat screen
-    private LinearLayout messages;
-    private ScrollView scroll;
-    private EditText input;
-    private Button send;
-
-    private volatile Process chatProc;
     private boolean urlOpened, loginStarted;
     private boolean chatStarted;
 
-    // home screen (after sign-in); chat view is built once and kept so the conversation survives
-    private View homeRoot, chatRoot;
+    // home screen (after sign-in): usage card + conversations card
+    private View homeRoot;
+    private LinearLayout sessionsBox;
+    private TextView engineLine;
     private boolean onHome;
     private TextView homeAccount, homeVersion, homeTokens, homeUpdated;
     private LinearLayout limitsBox;
     private Button refresh;
     private volatile boolean fetching;
-    private long sessionIn, sessionCached, sessionOut;
     private boolean ready;
     private LinearLayout notifyBox;
     static final String EXTRA_SIGNED_IN = "signedIn";
@@ -361,7 +356,7 @@ public class MainActivity extends Activity {
         if (loginStarted && status != null) checkSignedIn(); // back from the browser
         ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).cancel(2);
         updateSignInGate();
-        if (chatStarted && onHome) refreshUsage(); // auto-refresh when returning to home
+        if (chatStarted && onHome) { refreshUsage(); renderSessions(); } // auto-refresh when returning to home
     }
 
     @Override
@@ -414,8 +409,14 @@ public class MainActivity extends Activity {
         if (chatStarted) return;
         chatStarted = true;
         ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).cancel(2); // "Tap to return" no longer needed
-        buildChat();
+        CodexService.ensureStarted(this);
+        CodexService.listeners.add(this);
         showHome();
+    }
+
+    @Override
+    public void onChanged(String threadId) {
+        if (threadId == null && onHome) ui.post(this::renderSessions);
     }
 
     // ------------------------------------------------------------ home
@@ -425,18 +426,13 @@ public class MainActivity extends Activity {
         setContentView(homeRoot);
         onHome = true;
         refreshUsage();
+        renderSessions();
+        CodexService s = CodexService.get();
+        if (s != null) s.refreshPast();
     }
 
-    private void openChat() {
-        onHome = false;
-        setContentView(chatRoot);
-        scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
-    }
-
-    @Override
-    public void onBackPressed() {
-        if (chatStarted && !onHome) { showHome(); return; }
-        super.onBackPressed();
+    private void openThread(String id) {
+        startActivity(new Intent(this, ChatActivity.class).putExtra(ChatActivity.EXTRA_THREAD, id));
     }
 
     private View buildHome() {
@@ -448,10 +444,17 @@ public class MainActivity extends Activity {
         root.setPadding(dp(24), dp(28), dp(24), dp(24));
         sv.addView(root);
 
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = text("Mobile Codex", 26, FG);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setOnLongClickListener(v -> { startActivity(new Intent(this, TerminalActivity.class)); return true; });
-        root.addView(title);
+        titleRow.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView gear = text("⚙", 24, DIM);
+        gear.setPadding(dp(12), 0, dp(4), 0);
+        gear.setOnClickListener(v -> showSettings());
+        titleRow.addView(gear);
+        root.addView(titleRow);
         homeAccount = text("", 14, DIM);
         homeAccount.setPadding(0, dp(4), 0, dp(20));
         root.addView(homeAccount);
@@ -480,28 +483,166 @@ public class MainActivity extends Activity {
         card.addView(homeUpdated);
         root.addView(card);
 
-        homeTokens = text("", 14, DIM);
-        homeTokens.setPadding(0, dp(18), 0, 0);
+        // conversations card
+        LinearLayout sc = new LinearLayout(this);
+        sc.setOrientation(LinearLayout.VERTICAL);
+        sc.setBackground(round(BUBBLE_AI, dp(18)));
+        sc.setPadding(dp(18), dp(16), dp(18), dp(12));
+        LinearLayout sh = new LinearLayout(this);
+        sh.setGravity(Gravity.CENTER_VERTICAL);
+        TextView st = text("Conversations", 16, FG);
+        st.setTypeface(Typeface.DEFAULT_BOLD);
+        sh.addView(st, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button nw = pill("+ New", Color.WHITE, Color.BLACK);
+        nw.setTextSize(13);
+        nw.setPadding(dp(14), dp(6), dp(14), dp(6));
+        nw.setOnClickListener(v -> newConversation());
+        sh.addView(nw);
+        sc.addView(sh);
+        engineLine = text("", 12, DIM);
+        engineLine.setPadding(0, dp(4), 0, 0);
+        sc.addView(engineLine);
+        sessionsBox = new LinearLayout(this);
+        sessionsBox.setOrientation(LinearLayout.VERTICAL);
+        sc.addView(sessionsBox);
+        LinearLayout.LayoutParams scl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        scl.topMargin = dp(16);
+        root.addView(sc, scl);
+
+        homeTokens = text("", 13, DIM);
+        homeTokens.setPadding(0, dp(16), 0, 0);
         root.addView(homeTokens);
         homeVersion = text("", 12, DIM);
-        homeVersion.setPadding(0, dp(6), 0, dp(28));
+        homeVersion.setPadding(0, dp(4), 0, dp(20));
         root.addView(homeVersion);
-
-        Button open = pill("Open chat", Color.WHITE, Color.BLACK);
-        open.setOnClickListener(v -> openChat());
-        root.addView(open, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         updateHomeStatic();
         return sv;
+    }
+
+    // ------------------------------------------------------------ conversations
+
+    private void newConversation() {
+        CodexService s = CodexService.get();
+        if (s == null) { CodexService.ensureStarted(this); Toast.makeText(this, "Starting Codex…", Toast.LENGTH_SHORT).show(); return; }
+        s.newThread((id, err) -> {
+            if (id != null) openThread(id);
+            else Toast.makeText(this, "Couldn't start: " + err, Toast.LENGTH_LONG).show();
+        });
+    }
+
+    private void renderSessions() {
+        if (sessionsBox == null) return;
+        sessionsBox.removeAllViews();
+        CodexService s = CodexService.get();
+        if (s == null) { engineLine.setText("Starting…"); return; }
+        String eng = s.app() ? "App Server" : "Simple";
+        engineLine.setText(s.fellBack ? "App Server unavailable, using Simple" : "Engine: " + eng);
+        updateHomeStatic();
+        if (s.convs.isEmpty()) {
+            TextView none = text("No open conversations. Tap + New.", 14, DIM);
+            none.setPadding(0, dp(10), 0, dp(4));
+            sessionsBox.addView(none);
+        }
+        java.util.List<CodexService.Conv> open = new java.util.ArrayList<>(s.convs.values());
+        java.util.Collections.sort(open, (a, b) -> Long.compare(b.lastActivity, a.lastActivity));
+        java.util.Set<String> openIds = new java.util.HashSet<>();
+        for (CodexService.Conv c : open) {
+            openIds.add(c.id);
+            if (c.sessionId != null) openIds.add(c.sessionId);
+            String meta = (c.model == null ? "default model" : c.model) + (c.effort == null ? "" : " · " + c.effort) + " · " + Ui.ago(c.lastActivity);
+            sessionsBox.addView(sessionRow(Ui.glyph(c.state), Ui.glyphColor(c.state), c.title, meta, null,
+                    v -> openThread(c.id),
+                    v -> { confirmClose(c); return true; }));
+        }
+        if (!s.past.isEmpty()) {
+            TextView ph = text("Past", 13, DIM);
+            ph.setPadding(0, dp(14), 0, dp(2));
+            sessionsBox.addView(ph);
+            int n = 0;
+            for (org.json.JSONObject t : s.past) {
+                String id = t.optString("id");
+                if (openIds.contains(id) || n++ >= 15) continue;
+                String title = t.optString("name", "");
+                if (title.isEmpty() || "null".equals(title)) title = t.optString("preview", "Conversation");
+                long upd = Ui.toMillis(t.optLong("updatedAt", 0));
+                String meta = (t.isNull("model") ? "" : t.optString("model", "")) + (upd > 0 ? (t.isNull("model") ? "" : " · ") + Ui.ago(upd) : "");
+                sessionsBox.addView(sessionRow("○", DIM, CodexService.oneLine(title), meta, "Resume",
+                        v -> s.resume(id, (tid, err) -> {
+                            if (tid != null) openThread(tid);
+                            else Toast.makeText(this, "Couldn't resume: " + err, Toast.LENGTH_LONG).show();
+                        }), null));
+            }
+        }
+    }
+
+    private View sessionRow(String glyph, int glyphColor, String title, String meta, String action,
+                            View.OnClickListener click, View.OnLongClickListener longClick) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(10), 0, dp(10));
+        TextView g = text(glyph, 16, glyphColor);
+        g.setPadding(0, 0, dp(12), 0);
+        row.addView(g);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        TextView t = text(title, 15, FG);
+        t.setSingleLine(true);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        col.addView(t);
+        if (meta != null && !meta.isEmpty()) col.addView(text(meta, 12, DIM));
+        row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (action != null) {
+            TextView a = text(action, 13, FG);
+            a.setBackground(round(Color.rgb(48, 48, 48), dp(14)));
+            a.setPadding(dp(12), dp(5), dp(12), dp(5));
+            a.setOnClickListener(click);
+            row.addView(a);
+        }
+        row.setOnClickListener(click);
+        if (longClick != null) row.setOnLongClickListener(longClick);
+        return row;
+    }
+
+    private void confirmClose(CodexService.Conv c) {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(c.title)
+                .setItems(new String[]{"Open", "Close" + ("running".equals(c.state) ? " (stops it)" : ""), "Archive"}, (d, w) -> {
+                    CodexService s = CodexService.get();
+                    if (s == null) return;
+                    if (w == 0) openThread(c.id);
+                    else if (w == 1) s.close(c.id);
+                    else s.archive(c.id);
+                }).show();
+    }
+
+    private void showSettings() {
+        String cur = Prefs.engine(this);
+        String[] labels = {
+                "Simple (default)\nOne codex exec process per message. Most robust; replies appear step by step.",
+                "App Server\nOne long-lived codex app-server: live token streaming, interrupt, compact, fork, approvals."};
+        int sel = "appserver".equals(cur) ? 1 : 0;
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Engine")
+                .setSingleChoiceItems(labels, sel, (d, w) -> {
+                    String e = w == 1 ? "appserver" : "simple";
+                    Prefs.setEngine(this, e);
+                    CodexService s = CodexService.get();
+                    if (s != null) s.setEngine(e);
+                    d.dismiss();
+                    renderSessions();
+                })
+                .setNegativeButton("Close", null)
+                .show();
     }
 
     private void updateHomeStatic() {
         if (homeVersion == null) return;
         String v = prefs.getString("codexVersion", "");
         homeVersion.setText(v);
-        long total = sessionIn + sessionOut;
-        homeTokens.setText(total == 0 ? "Tokens this session: none yet"
-                : "Tokens this session: " + fmt(total) + "  (in " + fmt(sessionIn)
-                  + (sessionCached > 0 ? ", cached " + fmt(sessionCached) : "") + " · out " + fmt(sessionOut) + ")");
+        long total = 0;
+        CodexService s = CodexService.get();
+        if (s != null) for (CodexService.Conv c : s.convs.values()) total += c.tokensTotal;
+        homeTokens.setText(total == 0 ? "" : "Tokens in open conversations: " + fmt(total));
     }
 
     private static String fmt(long n) { return String.format(java.util.Locale.US, "%,d", n); }
@@ -569,150 +710,10 @@ public class MainActivity extends Activity {
 
     private static String shorten(String s) { return s.length() > 120 ? s.substring(0, 120) + "…" : s; }
 
-    // ------------------------------------------------------------ chat view
-
-    private void buildChat() {
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(BG);
-
-        LinearLayout top = new LinearLayout(this);
-        top.setGravity(Gravity.CENTER_VERTICAL);
-        top.setPadding(dp(6), dp(6), dp(6), dp(6));
-        TextView back = text("‹", 30, FG);
-        back.setPadding(dp(12), 0, dp(12), dp(4));
-        back.setOnClickListener(v -> showHome());
-        top.addView(back);
-        TextView title = text("Mobile Codex", 18, FG);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setOnLongClickListener(v -> { startActivity(new Intent(this, TerminalActivity.class)); return true; });
-        top.addView(title);
-        root.addView(top);
-
-        scroll = new ScrollView(this);
-        messages = new LinearLayout(this);
-        messages.setOrientation(LinearLayout.VERTICAL);
-        messages.setPadding(dp(12), dp(8), dp(12), dp(8));
-        scroll.addView(messages);
-        root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        LinearLayout bar = new LinearLayout(this);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(10), dp(8), dp(10), dp(10));
-        input = new EditText(this);
-        input.setHint("Ask Codex…");
-        input.setHintTextColor(DIM);
-        input.setTextColor(FG);
-        input.setTextSize(16);
-        input.setMaxLines(5);
-        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-        input.setBackground(round(Color.rgb(33, 33, 33), dp(22)));
-        input.setPadding(dp(16), dp(10), dp(16), dp(10));
-        bar.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        send = pill("Send", Color.WHITE, Color.BLACK);
-        send.setPadding(dp(18), dp(10), dp(18), dp(10));
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        slp.leftMargin = dp(8);
-        bar.addView(send, slp);
-        send.setOnClickListener(v -> onSend());
-        root.addView(bar);
-
-        chatRoot = root;
-        bubble("Hi! I'm Codex, running in Linux on this phone. Ask me anything.", false);
-    }
-
-    private TextView bubble(String s, boolean mine) {
-        TextView t = text(s, 15, FG);
-        t.setTextIsSelectable(true);
-        t.setBackground(round(mine ? BUBBLE_ME : BUBBLE_AI, dp(18)));
-        t.setPadding(dp(14), dp(10), dp(14), dp(10));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.gravity = mine ? Gravity.END : Gravity.START;
-        lp.topMargin = dp(6);
-        if (mine) lp.leftMargin = dp(48); else lp.rightMargin = dp(48);
-        messages.addView(t, lp);
-        scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
-        return t;
-    }
-
-    private void onSend() {
-        if (chatProc != null) { // acts as Stop while running
-            chatProc.destroy();
-            return;
-        }
-        String prompt = input.getText().toString().trim();
-        if (prompt.isEmpty()) return;
-        input.setText("");
-        bubble(prompt, true);
-        TextView reply = bubble("thinking…", false);
-        reply.setTextColor(DIM);
-        send.setText("Stop");
-        final boolean first = !prefs.getBoolean("hasSession", false);
-        new Thread(() -> {
-            String q = "'" + prompt.replace("'", "'\\''") + "'";
-            String flags = "--json --skip-git-repo-check -s danger-full-access -o /tmp/.mc-last";
-            String cmd = "mkdir -p /root/work && cd /root/work && rm -f /tmp/.mc-last && "
-                    + (first ? "/usr/local/bin/codex exec " + flags + " " + q
-                             : "/usr/local/bin/codex exec " + flags + " resume --last " + q
-                               + " || /usr/local/bin/codex exec " + flags + " " + q);
-            String out;
-            int code = -1;
-            try {
-                Process p = Linux.sh(this, cmd).start();
-                chatProc = p;
-                p.getOutputStream().close();
-                StringBuilder sb = new StringBuilder(); // non-JSON lines and error messages only
-                try (java.io.BufferedReader in = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = in.readLine()) != null) {
-                        String t = line.trim();
-                        if (!t.startsWith("{")) { sb.append(line).append('\n'); continue; }
-                        try {
-                            JSONObject ev = new JSONObject(t);
-                            String type = ev.optString("type");
-                            if ("turn.completed".equals(type)) {
-                                JSONObject u = ev.optJSONObject("usage");
-                                if (u != null) addTokens(u.optLong("input_tokens"), u.optLong("cached_input_tokens"), u.optLong("output_tokens"));
-                            } else if ("turn.failed".equals(type)) {
-                                JSONObject e = ev.optJSONObject("error");
-                                if (e != null) sb.append(e.optString("message")).append('\n');
-                            } else if ("error".equals(type)) {
-                                sb.append(ev.optString("message")).append('\n');
-                            }
-                        } catch (Exception ignored) {}
-                    }
-                }
-                code = p.waitFor();
-                out = Linux.stripAnsi(sb.toString());
-            } catch (Exception e) {
-                out = e.toString();
-            }
-            chatProc = null;
-            File last = new File(Linux.rootfs(this), "tmp/.mc-last");
-            String answer = last.exists() ? readSmall(last).trim() : "";
-            if (answer.isEmpty()) answer = code == 0 ? tail(out.trim(), 4000) : "⚠ " + tail(out.trim(), 1500);
-            if (code == 0) prefs.edit().putBoolean("hasSession", true).apply();
-            final String a = answer.isEmpty() ? "(no output)" : answer;
-            ui.post(() -> {
-                reply.setText(a);
-                reply.setTextColor(FG);
-                send.setText("Send");
-                scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
-            });
-        }).start();
-    }
-
-    private synchronized void addTokens(long in, long cached, long out) {
-        sessionIn += in;
-        sessionCached += cached;
-        sessionOut += out;
-    }
-
     @Override
     protected void onDestroy() {
         if (LoginService.listener == loginListener) LoginService.listener = null;
-        Process p = chatProc;
-        if (p != null) p.destroy();
+        CodexService.listeners.remove(this);
         super.onDestroy();
     }
 }

@@ -111,7 +111,7 @@ public class LoginService extends Service {
         int exit = -1;
         String error = null;
         try {
-            Process p = Linux.sh(this, "exec /usr/local/bin/codex login").start();
+            Process p = Linux.codexProcess(this, "login").start();
             proc = p;
             p.getOutputStream().close();
             Thread poll = new Thread(() -> { // BROWSER=mc-open writes the URL here

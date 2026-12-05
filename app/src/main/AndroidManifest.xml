@@ -40,5 +40,17 @@
         <service
             android:name=".LoginService"
             android:exported="false" />
+
+        <service
+            android:name=".CodexService"
+            android:exported="false" />
+
+        <activity
+            android:name=".ChatActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@android:style/Theme.Material.NoActionBar"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|uiMode" />
     </application>
 </manifest>
