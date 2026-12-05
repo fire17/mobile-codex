@@ -170,7 +170,17 @@ final class Stages {
                 + "t 'real sessions dir' \"mkdir -p sessions && touch sessions/.mc-probe && rm -f sessions/.mc-probe\"; "
                 + "if command -v python3 >/dev/null 2>&1; then t 'unix socket' \"python3 -c 'import socket;s=socket.socket(socket.AF_UNIX);s.bind(\\\"$D/sock\\\")'\"; "
                 + "else echo 'skip  unix socket (no python3)'; fi; "
-                + "rm -rf $D; echo; echo \"id: $(id)\"; echo \"umask: $(umask)\"; echo \"CODEX_HOME: $H\"; echo \"HOME: $HOME\"";
+                + "t 'dir fsync (sync dir)' \"sync -f sessions 2>/dev/null || sync sessions\"; "
+                + "rm -rf $D; echo; "
+                // the same path the device fails on: codex persisting its transcript as this user. A dummy API key
+                // means no model turn is spent and the account's login is not used; the probe session is removed.
+                + "echo '--- codex transcript write probe (no model turn) ---'; "
+                + "cd \"$HOME/work\" 2>/dev/null || cd /tmp; "
+                + "OPENAI_API_KEY=mc-probe CODEX_API_KEY=mc-probe timeout 40 /usr/local/bin/codex exec --skip-git-repo-check -s danger-full-access "
+                + "'mc diagnostics probe' </dev/null 2>&1 | grep -iE 'not permitted|permission denied|failed to save|os error' | head -8; "
+                + "n=$(grep -rl 'mc diagnostics probe' \"$H/sessions\" 2>/dev/null | head -5); "
+                + "if [ -n \"$n\" ]; then echo 'ok    transcript written'; rm -f $n; else echo 'FAIL  no transcript written'; fi; "
+                + "echo; echo \"id: $(id)\"; echo \"umask: $(umask)\"; echo \"CODEX_HOME: $H\"; echo \"HOME: $HOME\"";
         StringBuilder sb = new StringBuilder();
         sb.append("proot: ").append(Linux.prootName()).append(Linux.strict ? " (strict isolation ON)" : " (strict isolation OFF, root)").append('\n');
         sb.append("account: ").append(p == null ? "root" : p.user()).append('\n');
