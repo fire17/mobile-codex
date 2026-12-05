@@ -46,6 +46,8 @@ final class Stages {
 
     private Stages() {}
 
+    static void changedPublic() { changed(); }
+
     private static void changed() {
         main.post(() -> { for (Listener l : listeners) l.onStagesChanged(); });
     }
@@ -100,7 +102,8 @@ final class Stages {
     /** One line for the home screen, or "" when nothing is in progress. */
     static String activity() {
         StringBuilder sb = new StringBuilder();
-        if (tmux.state == State.RUNNING) sb.append("Preparing tmux…");
+        if (!Migrations.status.isEmpty()) sb.append(Migrations.status);
+        if (tmux.state == State.RUNNING) { if (sb.length() > 0) sb.append("  ·  "); sb.append("Preparing tmux…"); }
         if (pkg.state == State.RUNNING) {
             if (sb.length() > 0) sb.append("  ·  ");
             sb.append(pkg.percent >= 0 ? "Downloading Codex package " + pkg.percent + "%…" : "Preparing Codex package…");

@@ -1,0 +1,187 @@
+package dev.mobilecodex;
+
+import android.content.Context;
+import android.os.Build;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+
+/**
+ * Versioned, idempotent, in-place rootfs migrations, so installing a new APK over an old one updates Linux
+ * without uninstalling (and without signing in again). The steps live in assets/migrate.sh (also used by CI).
+ * Schema is persisted in filesDir/rootfs.schema and mirrored in /etc/mobilecodex-schema; it advances after
+ * every successful step, so an interrupted update resumes where it stopped. A failing step stops the chain
+ * (retried next launch) and never disables what already works.
+ */
+final class Migrations {
+    /** Must equal LATEST in assets/migrate.sh. */
+    static final int ROOTFS_SCHEMA = 7;
+
+    static final String[] DESCRIPTIONS = {
+            "",
+            "DNS and hosts",
+            "CA certificates",
+            "tmux configuration",
+            "Codex binary",
+            "account config",
+            "account users and ownership",
+            "account folders",
+    };
+    /** Steps that also run as each account's own user (after the root part). */
+    private static boolean perAccount(int n) { return n == 5 || n == 7; }
+
+    static volatile String status = "";   // "Updating Linux… (step k/N: description)" or a failure line
+    static volatile boolean running;
+    private static final Object lock = new Object();
+
+    private Migrations() {}
+
+    static File schemaFile(Context c) { return new File(c.getFilesDir(), "rootfs.schema"); }
+
+    static int schema(Context c) {
+        try (InputStream in = new java.io.FileInputStream(schemaFile(c))) {
+            byte[] b = new byte[16];
+            int n = in.read(b);
+            return n > 0 ? Integer.parseInt(new String(b, 0, n, StandardCharsets.UTF_8).trim()) : 0;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private static void setSchema(Context c, int v) {
+        write(schemaFile(c), String.valueOf(v));
+        write(new File(Linux.rootfs(c), "etc/mobilecodex-schema"), String.valueOf(v));
+    }
+
+    private static void write(File f, String s) {
+        try (OutputStream o = new FileOutputStream(f)) { o.write((s + "\n").getBytes(StandardCharsets.UTF_8)); } catch (Exception ignored) {}
+    }
+
+    private static long appVersion(Context c) {
+        try {
+            android.content.pm.PackageInfo pi = c.getPackageManager().getPackageInfo(c.getPackageName(), 0);
+            return Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    /** Blocking. Runs pending steps; returns null when Linux is up to date, else a one-line reason. */
+    static String run(Context c) {
+        synchronized (lock) {
+            running = true;
+            try {
+                installScript(c);
+                List<Profile> ps = Profile.load(c);
+                StringBuilder ids = new StringBuilder();
+                for (Profile p : ps) ids.append(' ').append(p.n);
+                int from = schema(c);
+                for (int n = from + 1; n <= ROOTFS_SCHEMA; n++) {
+                    status = "Updating Linux… (step " + (n - from) + "/" + (ROOTFS_SCHEMA - from) + ": " + DESCRIPTIONS[n] + ")";
+                    Stages.changedPublic();
+                    String out = capture(Linux.sh(c, "sh /usr/local/lib/mobilecodex/migrate.sh root " + n + ids));
+                    if (!out.contains("MC_STEP_OK")) return fail(n, out);
+                    if (perAccount(n)) {
+                        for (Profile p : ps) {
+                            String uo = capture(Linux.shAs(c, p, "sh /usr/local/lib/mobilecodex/migrate.sh user " + n));
+                            if (!uo.contains("MC_STEP_OK")) return fail(n, p.user() + ": " + uo);
+                        }
+                    }
+                    setSchema(c, n);
+                }
+                // native libs (proot) may have changed with the APK: re-run the cheap repair once per version
+                long v = appVersion(c);
+                long last = c.getSharedPreferences("mc", Context.MODE_PRIVATE).getLong("migratedAppVersion", -1);
+                if (v != last) {
+                    status = "Updating Linux… (checking accounts)";
+                    Stages.changedPublic();
+                    for (Profile p : ps) Profile.repair(c, p, true);
+                    for (Profile p : ps) capture(Linux.shAs(c, p, "sh /usr/local/lib/mobilecodex/migrate.sh user 7"));
+                    c.getSharedPreferences("mc", Context.MODE_PRIVATE).edit().putLong("migratedAppVersion", v).apply();
+                }
+                status = "";
+                return null;
+            } finally {
+                running = false;
+                Stages.changedPublic();
+            }
+        }
+    }
+
+    private static String fail(int n, String out) {
+        String l = lastLine(out.replace("MC_STEP_OK", ""));
+        status = "Linux update step " + n + " (" + DESCRIPTIONS[n] + ") failed: " + (l.isEmpty() ? "unknown" : l) + " · will retry";
+        return status;
+    }
+
+    /** assets/migrate.sh -> /usr/local/lib/mobilecodex/migrate.sh (world-readable, so accounts can run user steps). */
+    private static void installScript(Context c) {
+        File dir = new File(Linux.rootfs(c), "usr/local/lib/mobilecodex");
+        dir.mkdirs();
+        File f = new File(dir, "migrate.sh");
+        try (InputStream in = c.getAssets().open("migrate.sh"); OutputStream out = new FileOutputStream(f)) {
+            byte[] b = new byte[8192];
+            int n;
+            while ((n = in.read(b)) > 0) out.write(b, 0, n);
+        } catch (Exception ignored) {}
+        f.setReadable(true, false);
+        f.setExecutable(true, false);
+        dir.setReadable(true, false);
+        dir.setExecutable(true, false);
+    }
+
+    // ------------------------------------------------------------ escape hatch: full rootfs replacement
+
+    /**
+     * Not used yet. Unpacks a new rootfs archive into rootfs.new, carries /home and /root/.codex across
+     * (renames on the same filesystem: nothing is copied or read), then swaps directories. A crash before
+     * the final rename leaves the old rootfs in place; rootfs.old is removed afterwards.
+     */
+    static void replaceRootfs(Context c, File archive) throws java.io.IOException {
+        File files = c.getFilesDir();
+        File cur = Linux.rootfs(c), next = new File(files, "rootfs.new"), old = new File(files, "rootfs.old");
+        Bootstrap.deleteRecursive(next);
+        Bootstrap.mkdirs(next);
+        TarGz.extract(archive, next, (count, name) -> { });
+        for (String keep : new String[]{"home", "root/.codex", "root/work"}) {
+            File from = new File(cur, keep), to = new File(next, keep);
+            if (!from.exists()) continue;
+            Bootstrap.deleteRecursive(to);
+            Bootstrap.mkdirs(to.getParentFile());
+            if (!from.renameTo(to)) throw new java.io.IOException("could not move " + keep);
+        }
+        Bootstrap.deleteRecursive(old);
+        if (!cur.renameTo(old)) throw new java.io.IOException("could not retire the old rootfs");
+        if (!next.renameTo(cur)) { old.renameTo(cur); throw new java.io.IOException("could not activate the new rootfs"); }
+        Bootstrap.deleteRecursive(old);
+        setSchema(c, 0); // the fresh rootfs gets every migration again
+    }
+
+    // ------------------------------------------------------------ helpers
+
+    private static String capture(ProcessBuilder pb) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            Process pr = pb.start();
+            pr.getOutputStream().close();
+            try (InputStream in = pr.getInputStream()) {
+                byte[] b = new byte[8192];
+                int n;
+                while ((n = in.read(b)) > 0 && sb.length() < 20000) sb.append(new String(b, 0, n, StandardCharsets.UTF_8));
+            }
+            pr.waitFor();
+        } catch (Exception e) {
+            sb.append(e.getMessage());
+        }
+        return Linux.stripAnsi(sb.toString());
+    }
+
+    private static String lastLine(String s) {
+        String[] l = s.trim().split("\n");
+        return l.length == 0 ? "" : l[l.length - 1].trim();
+    }
+}

@@ -174,6 +174,49 @@ pr 3 'cd $HOME/work && OPENAI_API_KEY=dummy-key timeout 90 /usr/local/bin/codex 
 grep -iE "not permitted|PATH aliases|failed to save|rollout writer" "$OUT/codex-exec-fresh.txt" | head -8
 echo "::endgroup::"
 
+echo "::group::(f) UPGRADE: old-flow rootfs (schema 0, root login in /root/.codex) -> in-place migrations"
+OLD="$WORK/rootfs-old"; mkdir -p "$OLD"; tar xzf rootfs.tgz -C "$OLD" 2>/dev/null || true
+printf 'nameserver 1.1.1.1\n' > "$OLD/etc/resolv.conf"; mkdir -p "$OLD/tmp" "$OLD/usr/local/bin"; chmod 1777 "$OLD/tmp"
+cp "$ROOT/usr/local/bin/codex" "$OLD/usr/local/bin/codex"
+SAVED_ROOT="$ROOT"; ROOT="$OLD"
+pr root 'mkdir -p /root/.codex /root/work && printf "{}" > /root/.codex/auth.json && echo "sandbox_mode = \"danger-full-access\"" > /root/.codex/config.toml && echo old > /root/work/keep.txt'
+AUTH_BEFORE=$(sha256sum "$OLD/root/.codex/auth.json" | cut -d" " -f1)
+MIG="$GITHUB_WORKSPACE/app/src/main/assets/migrate.sh"
+mkdir -p "$OLD/usr/local/lib/mobilecodex"; cp "$MIG" "$OLD/usr/local/lib/mobilecodex/migrate.sh"; chmod 755 "$OLD/usr/local/lib/mobilecodex" "$OLD/usr/local/lib/mobilecodex/migrate.sh"
+# the app: reconcileProfiles() adopts the root login into codex1, then Migrations.run() steps 1..LATEST
+pr root 'sh /usr/local/lib/mobilecodex/migrate.sh adopt-root' | tail -1
+LATEST=$(sh "$MIG" latest); SCHEMA=0; MIGFAIL=""
+for n in $(seq 1 "$LATEST"); do
+  o=$(pr root "sh /usr/local/lib/mobilecodex/migrate.sh root $n 1" 2>&1)
+  echo "$o" | grep -q MC_STEP_OK || { MIGFAIL="root step $n: $(echo "$o" | tail -1)"; break; }
+  if [ "$n" = 5 ] || [ "$n" = 7 ]; then
+    u=$(pr 1 "sh /usr/local/lib/mobilecodex/migrate.sh user $n" 2>&1)
+    echo "$u" | grep -q MC_STEP_OK || { MIGFAIL="user step $n: $(echo "$u" | tail -1)"; break; }
+  fi
+  SCHEMA=$n; echo "step $n ok"
+done
+echo "schema after migrations: $SCHEMA / $LATEST ${MIGFAIL:+($MIGFAIL)}"
+AUTH_AFTER=$(sha256sum "$OLD/home/codex1/.codex/auth.json" 2>/dev/null | cut -d" " -f1)
+echo "auth.json before $AUTH_BEFORE after $AUTH_AFTER"
+cat "$OLD/home/codex1/.codex/config.toml"
+pr 1 'cd $HOME/work && OPENAI_API_KEY=dummy-key timeout 90 /usr/local/bin/codex exec --skip-git-repo-check -s danger-full-access "say hi upgraded" < /dev/null' > "$OUT/codex-exec-upgrade.txt" 2>&1
+grep -iE "not permitted|failed to save|rollout writer" "$OUT/codex-exec-upgrade.txt" | head -4
+UROLL=$(find "$OLD/home/codex1/.codex/sessions" -name 'rollout-*.jsonl' 2>/dev/null | wc -l)
+UERR=$(grep -ciE "Operation not permitted|failed to save" "$OUT/codex-exec-upgrade.txt" || true)
+pr root 'sh /usr/local/lib/mobilecodex/migrate.sh create 2' | tail -1
+echo secret2 > "$OLD/home/codex2/.codex/auth.json"; pr root 'sh /usr/local/lib/mobilecodex/migrate.sh repair 2' >/dev/null
+UX=$(pr 1 'cat /home/codex2/.codex/auth.json 2>&1; ls /home/codex2 2>&1')
+ROOT="$SAVED_ROOT"
+U1=fail; [ "$SCHEMA" = "$LATEST" ] && U1=pass
+U2=fail; [ -n "$AUTH_AFTER" ] && [ "$AUTH_BEFORE" = "$AUTH_AFTER" ] && U2=pass
+U3=fail; [ "$UROLL" -ge 1 ] && [ "$UERR" = 0 ] && U3=pass
+U4=fail; echo "$UX" | grep -q secret2 || { echo "$UX" | grep -qiE "denied|not permitted" && U4=pass; }
+echo "U1 (schema == latest): $U1"
+echo "U2 (auth.json byte-identical after migration): $U2"
+echo "U3 (upgraded codex1 writes its transcript, no EPERM): $U3"
+echo "U4 (upgraded codex1 cannot read /home/codex2): $U4"
+echo "::endgroup::"
+
 echo "::group::assertions"
 ROLLOUTS=$(find "$ROOT/home/codex3/.codex/sessions" -name 'rollout-*.jsonl' 2>/dev/null | wc -l)
 SAVE_ERR=$(grep -ciE "Failed to save the conversation transcript|Operation not permitted|os error 1\b" "$OUT/codex-exec-fresh.txt" || true)
@@ -191,6 +234,6 @@ echo "codex1 reading /home/codex2: $X"
 A2=fail; echo "$X" | grep -q "secret" || { echo "$X" | grep -qiE "denied|not permitted" && A2=pass; }
 echo "A1 (fresh codex3 writes its transcript, no EPERM): $A1"
 echo "A2 (codex1 cannot read /home/codex2): $A2"
-echo "AR=$AR A0=$A0 A1=$A1 A2=$A2" > "$OUT/assertions.txt"
+echo "AR=$AR A0=$A0 A1=$A1 A2=$A2 U1=$U1 U2=$U2 U3=$U3 U4=$U4" > "$OUT/assertions.txt"
 echo "::endgroup::"
-[ "$A0" = pass ] && [ "$A1" = pass ] && [ "$A2" = pass ]
+[ "$A0" = pass ] && [ "$A1" = pass ] && [ "$A2" = pass ] && [ "$U1" = pass ] && [ "$U2" = pass ] && [ "$U3" = pass ] && [ "$U4" = pass ]

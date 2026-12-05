@@ -236,6 +236,11 @@ public class MainActivity extends Activity implements CodexService.Listener, Sta
     private void setReady() {
         Linux.chooseProot(this);
         reconcileProfiles();
+        // in-place Linux update over an older install (resumable, idempotent, never touches logins or work)
+        new Thread(() -> {
+            Migrations.run(this);
+            ui.post(() -> { if (onHome) renderSessions(); });
+        }, "migrations").start();
         ui.post(() -> {
             ready = true;
             List<Profile> ps = Profile.load(this);

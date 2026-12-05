@@ -1,0 +1,136 @@
+#!/bin/sh
+# Mobile Codex in-place rootfs migrations: the single source used by the app (Migrations.java) and by CI.
+# Every step is idempotent and never reads or changes the CONTENT of any auth.json, profiles.json,
+# sessions/ or work/ (ownership metadata may be normalized).
+#   migrate.sh latest              print the latest schema number
+#   migrate.sh root <n> [N...]     root step n (N... = account numbers)
+#   migrate.sh user <n>            account step n, run as the account's user (HOME/CODEX_HOME set)
+#   migrate.sh create <N>          create user codex<N> (idempotent)             -> MC_OK uid:gid
+#   migrate.sh adopt-root          move the pre-accounts /root login into codex1  -> MC_OK uid:gid
+#   migrate.sh repair <N>          ownership repair of /home/codex<N>, as root     -> MC_ROOT_OK
+LATEST=7
+cmd="$1"; [ $# -gt 0 ] && shift
+
+ensure_user() {
+  N=$1; U=codex$N; H=/home/$U; ID=$((10000 + N))
+  chmod 1777 /tmp; [ -f /usr/local/bin/codex ] && chmod 755 /usr/local/bin/codex; mkdir -p /home
+  if ! id -u $U >/dev/null 2>&1; then
+    grep -q "^$U:" /etc/group || addgroup -g $ID $U
+    adduser -D -h $H -s /bin/sh -u $ID -G $U $U
+  fi
+  mkdir -p $H/.codex $H/work $H/.tmp
+}
+
+finish_user() {
+  C=$H/.codex/config.toml
+  if ! grep -qs '^sandbox_mode' $C; then
+    { echo 'sandbox_mode = "danger-full-access"'; cat $C 2>/dev/null || true; } > $C.new; mv $C.new $C
+  fi
+  chown -R $ID:$ID $H || true; chmod 700 $H || true
+  echo "MC_OK $(id -u $U):$(id -g $U)"
+}
+
+repair() {
+  N=$1; U=codex$N; H=/home/$U; ID=$((10000 + N))
+  [ -d $H ] || { echo MC_ROOT_OK; return 0; }
+  mkdir -p $H/.codex $H/work $H/.tmp
+  if [ "$N" = 1 ] && [ -d /root/.codex ]; then # leftovers of the root-era login (never auth.json)
+    for f in /root/.codex/* /root/.codex/.[!.]*; do
+      [ -e "$f" ] || continue; b=${f##*/}
+      [ "$b" = auth.json ] && continue
+      [ -e "$H/.codex/$b" ] || mv "$f" "$H/.codex/$b"
+    done
+  fi
+  chown -R $ID:$ID $H
+  chmod 700 $H $H/.codex
+  find $H/.codex $H/.tmp -type d ! -name '.proot-meta-file.*' -exec chmod 700 {} +
+  find $H/.codex -type f ! -name '.proot-meta-file.*' -exec chmod 600 {} +
+  echo MC_ROOT_OK
+}
+
+top_key() { # top_key <file> <key> <value>: add a top-level TOML key if missing (before any table)
+  grep -qs "^$2[ =]" "$1" || { { echo "$2 = $3"; cat "$1"; } > "$1.new" && mv "$1.new" "$1"; }
+}
+
+case "$cmd" in
+latest) echo $LATEST ;;
+create) ensure_user "$1"; finish_user ;;
+adopt-root)
+  ensure_user 1
+  if [ -d /root/.codex ]; then
+    for f in /root/.codex/* /root/.codex/.[!.]*; do
+      [ -e "$f" ] || continue; b=${f##*/}; rm -rf "$H/.codex/$b"; mv "$f" "$H/.codex/$b"
+    done
+    rmdir /root/.codex 2>/dev/null || true
+  fi
+  if [ -d /root/work ]; then
+    for f in /root/work/* /root/work/.[!.]*; do
+      [ -e "$f" ] || continue; b=${f##*/}; [ -e "$H/work/$b" ] || mv "$f" "$H/work/$b"
+    done
+  fi
+  finish_user ;;
+repair) repair "$1" ;;
+root)
+  n=$1; shift
+  case "$n" in
+  1) # DNS + hosts
+     printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions single-request\n' > /etc/resolv.conf
+     printf '127.0.0.1 localhost\n::1 localhost\n' > /etc/hosts
+     echo MC_STEP_OK ;;
+  2) # CA certificates (codex uses rustls with native roots via SSL_CERT_FILE)
+     [ -s /etc/ssl/certs/ca-certificates.crt ] || apk add --no-cache ca-certificates >/dev/null 2>&1
+     [ -s /etc/ssl/certs/ca-certificates.crt ] && echo MC_STEP_OK || echo "no CA bundle"
+     ;;
+  3) # tmux config (tmux itself is installed by the background tmux stage)
+     printf '%s\n' 'set -g exit-empty off' 'set -g status off' 'set -g history-limit 20000' \
+       'set -g default-terminal xterm-256color' 'set -g escape-time 10' 'set -g remain-on-exit on' \
+       'set -g window-size manual' > /etc/mc-tmux.conf
+     chmod 644 /etc/mc-tmux.conf; chmod 1777 /tmp
+     [ -x /usr/bin/tmux ] && chmod 755 /usr/bin/tmux
+     echo MC_STEP_OK ;;
+  6) # Linux users for every account + ownership repair
+     ok=1
+     for N in "$@"; do
+       ensure_user "$N"; finish_user | grep -q MC_OK || ok=0
+       repair "$N" | grep -q MC_ROOT_OK || ok=0
+     done
+     [ $ok = 1 ] && echo MC_STEP_OK || echo "user setup failed" ;;
+  4) # codex binary: refresh only when the latest release differs from the installed one
+     cur=$(/usr/local/bin/codex --version 2>/dev/null | awk '{print $NF}')
+     tag=$(wget -qO- https://api.github.com/repos/openai/codex/releases/latest 2>/dev/null \
+           | sed -n 's/.*"tag_name": *"rust-v\([^"]*\)".*/\1/p' | head -1)
+     if [ -z "$tag" ]; then echo "could not check the latest Codex version (offline?)"; exit 0; fi
+     if [ "$cur" != "$tag" ]; then
+       cd /tmp && rm -f c.tgz codex-aarch64-unknown-linux-musl \
+       && wget -q -O c.tgz https://github.com/openai/codex/releases/latest/download/codex-aarch64-unknown-linux-musl.tar.gz \
+       && tar xzf c.tgz && mv -f codex-aarch64-unknown-linux-musl /usr/local/bin/codex && chmod 755 /usr/local/bin/codex \
+       && rm -f c.tgz || { echo "Codex download failed"; exit 0; }
+     fi
+     echo "codex $(/usr/local/bin/codex --version 2>/dev/null)"
+     echo MC_STEP_OK ;;
+  5|7) # account steps run as each user; make sure the users exist and own their homes first
+     for N in "$@"; do ensure_user "$N" >/dev/null 2>&1; repair "$N" >/dev/null 2>&1; done
+     echo MC_STEP_OK ;;
+  *) echo "unknown step $n" ;;
+  esac ;;
+user)
+  n=$1
+  H="${CODEX_HOME:-$HOME/.codex}"; W="$HOME/work"
+  case "$n" in
+  7) # CODEX_HOME dirs Codex creates lazily (sessions/YYYY/MM/DD, tmp/arg0-linux, log)
+     mkdir -p "$H/sessions" "$H/tmp" "$H/log" "$W" && touch "$H/sessions/.mc-probe" && rm -f "$H/sessions/.mc-probe" \
+       && echo MC_STEP_OK || echo "CODEX_HOME not writable" ;;
+  5) # config.toml keys, merged (never overwritten)
+     mkdir -p "$H" "$W"; C="$H/config.toml"; touch "$C"
+     top_key "$C" sandbox_mode '"danger-full-access"'
+     top_key "$C" approval_policy '"never"'
+     grep -qsF "[projects.\"$W\"]" "$C" || printf '\n[projects."%s"]\ntrust_level = "trusted"\n' "$W" >> "$C"
+     if ! grep -qs 'code_mode_host' "$C"; then
+       if grep -qs '^\[features\]' "$C"; then sed -i '/^\[features\]/a code_mode_host = false' "$C"
+       else printf '\n[features]\ncode_mode_host = false\n' >> "$C"; fi
+     fi
+     echo MC_STEP_OK ;;
+  *) echo MC_STEP_OK ;;
+  esac ;;
+*) echo "usage: migrate.sh latest|root|user|create|adopt-root|repair" ;;
+esac

@@ -158,6 +158,12 @@ final class Profile {
 
     static String createScript(int n) { return ensureUser(n) + finishUser(); }
 
+    /** Same user creation via the shared migrate.sh (installed by Migrations); falls back to the inline script. */
+    static String createScriptShared(int n) {
+        return "if [ -f /usr/local/lib/mobilecodex/migrate.sh ]; then sh /usr/local/lib/mobilecodex/migrate.sh create " + n
+                + "; else " + createScript(n).replace("set -e; ", "") + "; fi";
+    }
+
     /** Moves the pre-accounts root login (/root/.codex, /root/work) into codex1. auth.json is moved, never read. */
     static String migrateScript() {
         return ensureUser(1)
