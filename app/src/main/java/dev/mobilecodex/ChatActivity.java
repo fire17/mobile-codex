@@ -161,7 +161,13 @@ public class ChatActivity extends Activity implements CodexService.Listener {
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         titleView.setSingleLine(true);
         titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        titleView.setOnLongClickListener(v -> { startActivity(new Intent(this, TerminalActivity.class)); return true; });
+        titleView.setOnLongClickListener(v -> {
+            CodexService s = svc();
+            // hidden debug screen: the live Codex TUI behind this conversation (Simple engine), else a shell
+            if (s != null && s.tui()) startActivity(new Intent(this, TuiActivity.class).putExtra(TuiActivity.EXTRA_THREAD, threadId));
+            else startActivity(new Intent(this, TerminalActivity.class));
+            return true;
+        });
         top.addView(titleView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         expandBtn = Ui.text(this, "⊕", 24, Ui.FG);
         expandBtn.setPadding(dp(10), 0, dp(6), 0);
@@ -295,6 +301,7 @@ public class ChatActivity extends Activity implements CodexService.Listener {
                 break;
             }
             case "approval": base = "⏸ waiting for your approval"; break;
+            case "starting": base = "◌ Starting Codex…"; break;
             case "error": base = "✗ " + (c.lastError == null ? "error" : c.lastError); break;
             default: base = "";
         }
@@ -502,11 +509,13 @@ public class ChatActivity extends Activity implements CodexService.Listener {
         String q = s.substring(1).toLowerCase();
         int n = 0;
         CodexService svc = svc();
-        boolean simple = svc != null && !svc.app();
+        boolean exec = svc != null && !svc.app() && !svc.tui();
+        boolean tui = svc != null && svc.tui();
         for (String[] cmd : SLASH) {
             if (!cmd[0].startsWith(q)) continue;
-            String why = simple ? simpleLimit(cmd[0]) : null;
-            boolean ok = "y".equals(cmd[2]) && why == null;
+            String why = exec ? simpleLimit(cmd[0]) : null;
+            if (tui && "n".equals(cmd[2])) why = tuiPicker(cmd[0]) ? "Codex picker: opens in the debug terminal (long-press title)" : "Sent to Codex";
+            boolean ok = ("y".equals(cmd[2]) && why == null) || (tui && "n".equals(cmd[2]) && !tuiPicker(cmd[0]));
             TextView row = Ui.text(this, "/" + cmd[0] + "   " + (why != null ? why : cmd[1]), 14, ok ? Ui.FG : Ui.DIM);
             row.setPadding(dp(14), dp(9), dp(14), dp(9));
             if (ok) row.setOnClickListener(v -> {
@@ -520,12 +529,23 @@ public class ChatActivity extends Activity implements CodexService.Listener {
         container.setVisibility(n == 0 ? View.GONE : View.VISIBLE);
     }
 
-    /** Commands that need the App Server engine (null = works in Simple too). */
+    /** Exec engine: commands that need another engine (null = works). */
     static String simpleLimit(String cmd) {
         switch (cmd) {
-            case "fork": return "Needs App Server engine (Settings)";
-            case "approvals": return "Simple mode never asks (full access)";
+            case "fork": return "Needs Simple or App Server engine";
+            case "approvals": return "Exec never asks (full access)";
             default: return null;
+        }
+    }
+
+    /** Simple engine: Codex's own commands that open an interactive picker in the TUI. */
+    static boolean tuiPicker(String cmd) {
+        switch (cmd) {
+            case "permissions": case "presets": case "skills": case "theme": case "statusline": case "resume":
+            case "agents": case "experimental": case "mcp": case "apps": case "plugins": case "memories":
+            case "hooks": case "approve": case "config": case "keymap":
+                return true;
+            default: return false;
         }
     }
 
@@ -555,19 +575,23 @@ public class ChatActivity extends Activity implements CodexService.Listener {
             case "diff": runLocal("git status --short 2>&1; echo; git diff 2>&1 | head -c 20000", "git diff"); break;
             case "pwd": local("Working directory: " + Linux.WORK_DIR); break;
             case "init":
+                if (s.tui()) { s.tuiCommand(threadId, "/init"); local("Sent /init to Codex."); break; }
                 s.send(threadId, "Generate a file named AGENTS.md that serves as a contributor guide for this repository. "
                         + "Inspect the project first (structure, build/test commands, coding style, conventions) and keep it concise.");
                 break;
             case "mention": mention(); break;
             case "approvals":
+                if (s.tui()) { s.tuiCommand(threadId, "/approvals"); local("Sent /approvals to Codex (picker: long-press the title)."); break; }
                 if (!s.app()) { local("/approvals: " + simpleLimit("approvals")); break; }
                 approvals();
                 break;
             case "rename":
+                if (s.tui() && !arg.isEmpty()) { s.rename(threadId, arg); s.tuiCommand(threadId, "/rename " + arg); break; }
                 if (arg.isEmpty()) { input.setText("/rename "); input.setSelection(input.getText().length()); }
                 else s.rename(threadId, arg);
                 break;
             case "fork":
+                if (s.tui()) { s.tuiCommand(threadId, "/fork"); local("Sent /fork to Codex."); break; }
                 s.fork(threadId, (id, err) -> {
                     if (id != null) startActivity(new Intent(this, ChatActivity.class).putExtra(EXTRA_THREAD, id));
                     else toast("Fork failed: " + err);
@@ -582,6 +606,11 @@ public class ChatActivity extends Activity implements CodexService.Listener {
                 finish();
                 break;
             default: {
+                if (s.tui()) { // real Codex: hand any other slash command to the TUI itself
+                    s.tuiCommand(threadId, line);
+                    local(tuiPicker(cmd) ? "Sent " + line + " to Codex. It opens a picker: long-press the title to use it." : "Sent " + line + " to Codex.");
+                    return;
+                }
                 if (!s.app() && simpleLimit(cmd) != null) { local("/" + cmd + ": " + simpleLimit(cmd)); return; }
                 for (String[] k : SLASH) if (k[0].equals(cmd)) { local("/" + cmd + " is not available on mobile."); return; }
                 local("Unknown command /" + cmd);

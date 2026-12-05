@@ -433,8 +433,7 @@ public class MainActivity extends Activity implements CodexService.Listener {
 
     private void openThread(String id) {
         CodexService s = CodexService.get();
-        if (s != null && s.tui()) startActivity(new Intent(this, TuiActivity.class).putExtra(TuiActivity.EXTRA_THREAD, id));
-        else startActivity(new Intent(this, ChatActivity.class).putExtra(ChatActivity.EXTRA_THREAD, id));
+        startActivity(new Intent(this, ChatActivity.class).putExtra(ChatActivity.EXTRA_THREAD, id));
     }
 
     private View buildHome() {

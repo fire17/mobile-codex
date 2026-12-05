@@ -196,7 +196,7 @@ public class TuiActivity extends Activity implements TerminalSessionClient, Term
     @Override public void onTextChanged(TerminalSession s) { view.onScreenUpdated(); }
     @Override public void onTitleChanged(TerminalSession s) {}
     @Override public void onSessionFinished(TerminalSession s) {
-        // tmux session ended (Codex exited) -> back to the list
+        // debug view only: the tmux client ended; the app restarts Codex itself if it died
         CodexService svc = CodexService.get();
         if (svc != null) svc.tmux.poll();
         if (!isFinishing()) finish();

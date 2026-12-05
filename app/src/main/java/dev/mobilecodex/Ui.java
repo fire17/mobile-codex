@@ -72,6 +72,7 @@ final class Ui {
             case "approval": return "⏸";
             case "error": return "✗";
             case "notLoaded": return "○";
+            case "starting": return "◌";
             default: return "✓";
         }
     }

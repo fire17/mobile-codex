@@ -381,7 +381,7 @@ public class CodexService extends Service implements AppServer.Handler {
         Conv c = convs.get(threadId);
         if (c == null) return;
         if (c.items.isEmpty() || "New chat".equals(c.title)) c.title = oneLine(text);
-        if (tui()) { tmux.sendKeys(c, text, true); return; }
+        if (tui()) { tmux.send(c, text); return; }
         if (!app()) { exec.send(c, text); return; }
         JSONObject p = new JSONObject();
         try {
@@ -462,6 +462,7 @@ public class CodexService extends Service implements AppServer.Handler {
 
     void compact(String threadId) {
         Conv c = convs.get(threadId);
+        if (tui()) { if (c != null) { c.info("info", "Compacting conversation…"); tmux.typeCommand(c, "/compact"); changed(threadId); } return; }
         if (!app()) {
             if (c != null) { exec.send(c, "Summarize our conversation so far in a compact form I can keep working from."); }
             return;
@@ -476,6 +477,13 @@ public class CodexService extends Service implements AppServer.Handler {
 
     void review(String threadId, String instructions) {
         Conv c = convs.get(threadId);
+        if (tui()) {
+            if (c == null) return;
+            if (instructions == null || instructions.isEmpty()) { c.info("info", "Opening Codex review (choose the target in the debug terminal if asked)…"); tmux.typeCommand(c, "/review"); }
+            else tmux.send(c, "Review the current code changes. " + instructions);
+            changed(threadId);
+            return;
+        }
         if (!app()) { if (c != null) exec.review(c, instructions); return; }
         JSONObject p = new JSONObject();
         try {
@@ -507,10 +515,16 @@ public class CodexService extends Service implements AppServer.Handler {
     void rename(String threadId, String name) {
         Conv c = convs.get(threadId);
         if (c != null) { c.title = name; changed(threadId); changed(null); }
-        if (!app()) return;
+        if (!app()) return; // Simple: ChatActivity also types /rename into Codex
         JSONObject p = new JSONObject();
         try { p.put("threadId", threadId).put("name", name); } catch (Exception ignored) {}
         call("thread/name/set", p, null);
+    }
+
+    /** Simple engine: type one of Codex's own slash commands into the TUI. */
+    void tuiCommand(String threadId, String cmd) {
+        Conv c = convs.get(threadId);
+        if (c != null && tui()) tmux.typeCommand(c, cmd);
     }
 
     void rpc(String method, JSONObject params, AppServer.Callback cb) { call(method, params, cb); }
