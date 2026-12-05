@@ -105,25 +105,34 @@ echo "::group::(a) self-test as codex1"
 pr 1 "$SELFTEST" 2>&1 | tee "$OUT/selftest.txt"
 echo "::endgroup::"
 
-echo "::group::(b)+(c) codex exec as codex1 under strace"
-cat >> "$ROOT/home/codex1/.codex/config.toml" <<'EOF'
+echo "::group::(b) codex exec as codex1 (a dummy API key, so a real turn starts and the transcript is persisted)"
+cat >> "$ROOT/home/codex1/.codex/config.toml" <<'EOF2'
 
 [features]
 code_mode_host = false
-EOF
-strace -f -qq -o "$OUT/strace.txt" -e trace=file,desc,ipc,%process -e signal=none \
-  bash -c "$(declare -f pr); ROOT='$ROOT' PROOT='$PROOT' pr 1 'cd \$HOME/work && timeout 60 /usr/local/bin/codex exec --skip-git-repo-check -s danger-full-access \"say hi\" < /dev/null'" \
+EOF2
+pr root "apk add --no-cache strace >/dev/null 2>&1; command -v strace" || true
+pr 1 'cd $HOME/work && OPENAI_API_KEY=dummy-key CODEX_API_KEY=dummy-key timeout 90 /usr/local/bin/codex exec --skip-git-repo-check -s danger-full-access "say hi" < /dev/null' \
   > "$OUT/codex-exec.txt" 2>&1
 echo "exit: $?"; tail -40 "$OUT/codex-exec.txt"
 echo "::endgroup::"
 
-echo "::group::EPERM / EACCES lines (strace)"
-grep -E "EPERM|EACCES" "$OUT/strace.txt" | grep -v ENOENT | sed -E 's/^[0-9]+ +//' | sort | uniq -c | sort -rn | head -80 | tee "$OUT/eperm.txt"
+echo "::group::(c) the same under strace INSIDE the guest (proot emulates ptrace for its tracees)"
+pr 1 'cd $HOME/work && OPENAI_API_KEY=dummy-key CODEX_API_KEY=dummy-key timeout 90 strace -f -qq -o /tmp/mc-strace.txt -e trace=file,desc,ipc,%process -e signal=none /usr/local/bin/codex exec --skip-git-repo-check -s danger-full-access "say hi again" < /dev/null' \
+  > "$OUT/codex-exec-strace.txt" 2>&1
+echo "exit: $?"; tail -5 "$OUT/codex-exec-strace.txt"
+cp "$ROOT/tmp/mc-strace.txt" "$OUT/strace.txt" 2>/dev/null || echo "(no guest strace output)"
+echo "::endgroup::"
+
+echo "::group::EPERM / EACCES lines (guest strace) and in codex output"
+touch "$OUT/strace.txt"
+grep -E "EPERM|EACCES" "$OUT/strace.txt" | sed -E 's/^[0-9]+ +//' | sort | uniq -c | sort -rn | head -80 | tee "$OUT/eperm.txt"
+grep -inE "not permitted|permission denied|failed to save" "$OUT/codex-exec.txt" "$OUT/codex-exec-strace.txt" | head -20
 echo "::endgroup::"
 
 echo "::group::assertions"
 ROLLOUTS=$(find "$ROOT/home/codex1/.codex/sessions" -name 'rollout-*.jsonl' 2>/dev/null | wc -l)
-SAVE_ERR=$(grep -c "Failed to save the conversation transcript\|Operation not permitted" "$OUT/codex-exec.txt" || true)
+SAVE_ERR=$(grep -ciE "Failed to save the conversation transcript|Operation not permitted|os error 1\b" "$OUT/codex-exec.txt" || true)
 echo "rollout files for codex1: $ROLLOUTS"
 echo "transcript/EPERM errors in codex output: $SAVE_ERR"
 A1=fail; [ "$ROLLOUTS" -ge 1 ] && [ "$SAVE_ERR" = 0 ] && A1=pass
