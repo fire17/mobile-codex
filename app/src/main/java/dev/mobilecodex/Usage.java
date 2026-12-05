@@ -38,10 +38,10 @@ final class Usage {
             ProcessBuilder pb = Linux.codexProcess(c, profile, "app-server");
             pb.redirectErrorStream(false); // keep stderr out of the JSON-RPC stream
             p = pb.start();
-            final java.io.InputStream err = p.getErrorStream();
+            final java.io.InputStream stderr = p.getErrorStream();
             Thread drain = new Thread(() -> {
                 byte[] b = new byte[4096];
-                try { while (err.read(b) > 0) { /* discard */ } } catch (Exception ignored) {}
+                try { while (stderr.read(b) > 0) { /* discard */ } } catch (Exception ignored) {}
             });
             drain.setDaemon(true);
             drain.start();
