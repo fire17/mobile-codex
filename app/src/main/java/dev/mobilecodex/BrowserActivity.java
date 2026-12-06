@@ -85,7 +85,7 @@ public class BrowserActivity extends Activity {
         title.setEllipsize(TextUtils.TruncateAt.END);
         title.setPadding(Ui.dp(this, 6), 0, Ui.dp(this, 6), 0);
         bar.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        bar.addView(barButton("Chrome", v -> openExternal()));
+        bar.addView(barButton(getIntent().getStringExtra(EXTRA_URL) == null ? "Open with" : "Chrome", v -> openExternal()));
         bar.addView(barButton("✕", v -> finish()));
         root.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 44)));
 
@@ -113,7 +113,9 @@ public class BrowserActivity extends Activity {
             @Override public void onReceivedTitle(WebView v, String t) { setTitleFrom(v); }
         });
         web.setDownloadListener((u, ua, cd, mime, len) -> {
-            Ui.toast(this, "Can't show " + (mime == null ? "this file" : mime) + " here yet; opening outside");
+            File local = localFile(u);
+            if (local != null) { OpenProvider.view(this, local, null); return; } // a file of this home: "Open with…"
+            Ui.toast(this, "Downloading " + (mime == null ? "file" : mime) + " in the browser");
             openExternalUrl(u);
         });
         root.addView(web, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
@@ -146,9 +148,23 @@ public class BrowserActivity extends Activity {
         title.setText(t);
     }
 
+    /** The home file behind a URL of this activity's HomeServer (confined like every request), else null. */
+    private File localFile(String u) {
+        if (server == null || u == null) return null;
+        String base = "http://127.0.0.1:" + server.port();
+        if (!u.startsWith(base + "/")) return null;
+        File f = server.resolve(u.substring(base.length()));
+        return f != null && f.isFile() ? f : null;
+    }
+
+    /** Web pages go to the default browser; a local file (only reachable while this screen is open) to "Open with…". */
     private void openExternal() {
         String u = web.getUrl();
-        if (u != null) openExternalUrl(u);
+        if (u == null) return;
+        File local = localFile(u);
+        if (local != null) OpenProvider.view(this, local, null);
+        else if (server != null && u.startsWith("http://127.0.0.1:" + server.port() + "/")) Ui.toast(this, "Folders can't be opened outside");
+        else openExternalUrl(u);
     }
 
     private void openExternalUrl(String u) {

@@ -183,6 +183,7 @@ pr root 'mkdir -p /root/.codex /root/work && printf "{}" > /root/.codex/auth.jso
 AUTH_BEFORE=$(sha256sum "$OLD/root/.codex/auth.json" | cut -d" " -f1)
 MIG="$GITHUB_WORKSPACE/app/src/main/assets/migrate.sh"
 mkdir -p "$OLD/usr/local/lib/mobilecodex"; cp "$MIG" "$OLD/usr/local/lib/mobilecodex/migrate.sh"; chmod 755 "$OLD/usr/local/lib/mobilecodex" "$OLD/usr/local/lib/mobilecodex/migrate.sh"
+cp "$GITHUB_WORKSPACE/app/src/main/assets/mc-open" "$OLD/usr/local/lib/mobilecodex/mc-open"; chmod 755 "$OLD/usr/local/lib/mobilecodex/mc-open" # Migrations.installScript
 # the app: reconcileProfiles() adopts the root login into codex1, then Migrations.run() steps 1..LATEST
 pr root 'sh /usr/local/lib/mobilecodex/migrate.sh adopt-root' | tail -1
 LATEST=$(sh "$MIG" latest); SCHEMA=0; MIGFAIL=""
@@ -398,6 +399,32 @@ echo "F3 (codex2 can neither run nor read codex7's package): $F3"
 echo "FULL: F1=$F1 F2=$F2 F3=$F3"
 echo "::endgroup::"
 
+echo "::group::(k) OPEN IN THE APP: xdg-open shim (migration 10) -> per-account outbox; codex2 cannot write codex1's outbox"
+MIG="$GITHUB_WORKSPACE/app/src/main/assets/migrate.sh"
+mkdir -p "$ROOT/usr/local/lib/mobilecodex"; cp "$MIG" "$ROOT/usr/local/lib/mobilecodex/migrate.sh"
+cp "$GITHUB_WORKSPACE/app/src/main/assets/mc-open" "$ROOT/usr/local/lib/mobilecodex/mc-open"
+chmod 755 "$ROOT/usr/local/lib/mobilecodex" "$ROOT/usr/local/lib/mobilecodex/migrate.sh" "$ROOT/usr/local/lib/mobilecodex/mc-open"
+pr root 'sh /usr/local/lib/mobilecodex/migrate.sh root 10 1 2' </dev/null 2>&1 | tail -1
+pr root 'ls -l /usr/local/bin/mc-open /usr/local/bin/xdg-open /usr/local/bin/sensible-browser /usr/local/bin/x-www-browser /usr/local/bin/www-browser' </dev/null 2>&1
+OX=$(pr 1 'cd $HOME/work && printf "<title>x</title>" > x.html && xdg-open ./x.html; echo "rc=$?"; ls -la $HOME/.mc-open; cat $HOME/.mc-open/*.req' </dev/null 2>&1)
+echo "$OX"
+O1=fail; grep -qx "opened in Mobile Codex: /home/codex1/work/x.html" <<<"$OX" && grep -qx "rc=0" <<<"$OX" && O1=pass
+REQ=$(cat "$ROOT"/home/codex1/.mc-open/*.req 2>/dev/null)
+O2=fail; [ "$REQ" = "/home/codex1/work/x.html" ] && O2=pass
+echo "O1 (xdg-open ./x.html as codex1: exit 0 + 'opened in Mobile Codex: <abs path>'): $O1"
+echo "O2 (codex1's outbox holds a .req with the absolute path, read host-side as the app does): $O2 [$REQ]"
+OS=$(pr 1 'cd $HOME/work; sensible-browser "file:///home/codex1/work/x.html" && x-www-browser https://example.com/ && www-browser sub/../x.html && "$HOME/../../usr/local/bin/xdg-open" http://0.0.0.0:8000/; stat -c "%a %u" $HOME/.mc-open' </dev/null 2>&1)
+echo "$OS"
+O3=fail; [ "$(cat "$ROOT"/home/codex1/.mc-open/*.req 2>/dev/null | wc -l)" -ge 5 ] && grep -q "^https://example.com/$" "$ROOT"/home/codex1/.mc-open/*.req \
+  && grep -qx "700 10001" <<<"$OS" && O3=pass
+echo "O3 (sensible-browser/x-www-browser/www-browser + file:// + URL pass-through; outbox 0700 owned by codex1): $O3"
+OW=$(pr 2 'echo /home/codex2/secret > /home/codex1/.mc-open/evil.req 2>&1; echo "w=$?"; ls /home/codex1/.mc-open 2>&1; echo "l=$?"' </dev/null 2>&1)
+echo "codex2 -> codex1's outbox: $OW"
+O4=fail; [ ! -e "$ROOT/home/codex1/.mc-open/evil.req" ] && grep -q "w=[1-9]" <<<"$OW" && O4=pass
+echo "O4 (codex2 can neither write nor list codex1's outbox): $O4"
+echo "OPEN: O1=$O1 O2=$O2 O3=$O3 O4=$O4"
+echo "::endgroup::"
+
 echo "::group::assertions"
 ROLLOUTS=$(find "$ROOT/home/codex3/.codex/sessions" -name 'rollout-*.jsonl' 2>/dev/null | wc -l)
 SAVE_ERR=$(grep -ciE "Failed to save the conversation transcript|Operation not permitted|os error 1\b" "$OUT/codex-exec-fresh.txt" || true)
@@ -415,10 +442,11 @@ echo "codex1 reading /home/codex2: $X"
 A2=fail; echo "$X" | grep -q "secret" || { echo "$X" | grep -qiE "denied|not permitted" && A2=pass; }
 echo "A1 (fresh codex3 writes its transcript, no EPERM): $A1"
 echo "A2 (codex1 cannot read /home/codex2): $A2"
-echo "AR=$AR A0=$A0 A1=$A1 A2=$A2 U1=$U1 U2=$U2 U3=$U3 U4=$U4 T1=$T1 T2=$T2 T3=$T3 | code mode: C0=$C0 C1=$C1 C2=$C2 C3=$C3 | full: F1=$F1 F2=$F2 F3=$F3 | live probe (informational): L1=$L1 L2=$L2 L3=$L3 L4=$L4 L5=$L5 L6=$L6" > "$OUT/assertions.txt"
+echo "AR=$AR A0=$A0 A1=$A1 A2=$A2 U1=$U1 U2=$U2 U3=$U3 U4=$U4 T1=$T1 T2=$T2 T3=$T3 | code mode: C0=$C0 C1=$C1 C2=$C2 C3=$C3 | full: F1=$F1 F2=$F2 F3=$F3 | open: O1=$O1 O2=$O2 O3=$O3 O4=$O4 | live probe (informational): L1=$L1 L2=$L2 L3=$L3 L4=$L4 L5=$L5 L6=$L6" > "$OUT/assertions.txt"
 cat "$OUT/assertions.txt"
 echo "::endgroup::"
 [ "$A0" = pass ] && [ "$A1" = pass ] && [ "$A2" = pass ] && [ "$U1" = pass ] && [ "$U2" = pass ] && [ "$U3" = pass ] && [ "$U4" = pass ] \
   && [ "$AR" = pass ] && [ "$T1" = pass ] && [ "$T2" = pass ] && [ "$T3" = pass ] \
   && [ "$C0" = pass ] && [ "$C1" = pass ] && [ "$C2" = pass ] && [ "$C3" = pass ] \
-  && [ "$F1" = pass ] && [ "$F2" = pass ] && [ "$F3" = pass ]
+  && [ "$F1" = pass ] && [ "$F2" = pass ] && [ "$F3" = pass ] \
+  && [ "$O1" = pass ] && [ "$O2" = pass ] && [ "$O3" = pass ] && [ "$O4" = pass ]

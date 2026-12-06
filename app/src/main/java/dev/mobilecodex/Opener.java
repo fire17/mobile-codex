@@ -56,6 +56,7 @@ final class Opener {
         for (String seg : rel.split("/")) {
             if (seg.startsWith(".")) { Ui.toast(c, "Hidden files and folders are not opened: " + clip(gp)); return; }
         }
+        if (f.isFile() && !OpenPath.inBrowser(f.getName())) { OpenProvider.view(c, f, null); return; } // PDF, zip, docx, apk...
         BrowserActivity.openFile(c, p.n, rel);
     }
 

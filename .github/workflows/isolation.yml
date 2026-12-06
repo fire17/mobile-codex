@@ -4,7 +4,7 @@ name: isolation
 # Runs only when isolation-relevant code changes, nightly, or on demand. Never blocks the APK (build.yml).
 on:
   push:
-    branches: [main, accounts]
+    branches: [main, dev, accounts]
     paths:
       - "app/src/main/java/**/Linux.java"
       - "app/src/main/java/**/Profile.java"

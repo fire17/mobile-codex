@@ -153,6 +153,17 @@ final class OpenPath {
         return Math.min(i, j);
     }
 
+    /**
+     * Shown inside the in-app browser (WebView): pages, images, SVG, text/code/markdown/JSON (as text), video and audio.
+     * Everything else (PDF, archives, office documents, APKs, unknown binaries) goes to "Open with…" another app.
+     */
+    static boolean inBrowser(String name) {
+        String m = mime(name);
+        return m.startsWith("text/") || m.startsWith("image/") || m.startsWith("video/") || m.startsWith("audio/")
+                || m.startsWith("application/json") || m.startsWith("application/xml") || m.startsWith("application/wasm")
+                || m.startsWith("font/");
+    }
+
     /** Content type by extension; text-like files are text/plain so the WebView shows them instead of downloading. */
     static String mime(String name) {
         String n = name.toLowerCase(Locale.ROOT);

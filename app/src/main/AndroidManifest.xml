@@ -65,5 +65,11 @@
             android:windowSoftInputMode="adjustResize"
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|uiMode" />
+
+        <provider
+            android:name=".OpenProvider"
+            android:authorities="dev.mobilecodex.open"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

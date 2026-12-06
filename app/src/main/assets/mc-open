@@ -21,6 +21,10 @@ case "$t" in
   [A-Za-z]*:*) case "${t%%:*}" in *[!A-Za-z0-9+.-]*) t="$PWD/$t" ;; esac ;; # scheme:... = URL, kept as is
   *) t="$PWD/$t" ;;
 esac
+case "$t" in # tidy ./ and dir/.. while the directory exists (the app canonicalizes and confines it again anyway)
+  /*) dd=$(dirname "$t"); bb=$(basename "$t")
+      if [ -d "$dd" ] && dd=$(cd "$dd" 2>/dev/null && pwd); then t="${dd%/}/$bb"; fi ;;
+esac
 d="${HOME:-/root}/.mc-open"
 [ -d "$d" ] || mkdir -p -m 700 "$d" || { echo "xdg-open: cannot create $d" >&2; exit 1; }
 ts=$(date +%s%N 2>/dev/null)
