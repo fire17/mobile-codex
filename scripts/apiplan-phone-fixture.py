@@ -51,7 +51,9 @@ def run(root):
     network_marker = trap / 'unexpected-fetch'
     for name in ('security', 'codex', 'git', 'curl', 'wget', 'ollama', 'ssh'):
         p = trap / name
-        p.write_text('#!/bin/sh\nprintf forbidden >> "$APIPLAN_FIXTURE_COMMAND_MARKER"\nexit 44\n')
+        # Record WHICH blocked program ran and its arguments (each cut to 40 chars; synthetic CI data only).
+        p.write_text('#!/bin/sh\n{ printf \'%s\' "${0##*/}"; for a in "$@"; do printf \' [%.40s]\' "$a"; done; echo; }'
+                     ' >> "$APIPLAN_FIXTURE_COMMAND_MARKER"\nexit 44\n')
         p.chmod(0o700)
     guard = trap / 'guard.ts'
     guard.write_text('''const nativeFetch = globalThis.fetch;
@@ -87,8 +89,10 @@ globalThis.fetch = ((input, init) => {
                                    capture_output=True, text=True, timeout=90)
         require(installed.returncode == 0, 'per-user install failed (output not echoed)')
         require(snapshot(auth) == before, 'installer changed synthetic auth')
-        require(not marker.exists(), 'installer ran forbidden command')
-        require(not network_marker.exists(), 'installer attempted non-loopback fetch')
+        if marker.exists():
+            raise AssertionError('blocked program ran during install: ' + marker.read_text().strip())
+        if network_marker.exists():
+            raise AssertionError('non-loopback fetch attempted during install: ' + network_marker.read_text().strip())
         require(commands.is_dir() and (commands / 'apiplan').is_file(), 'per-user shim missing')
         added = home_files(home) - existing
         require(all(x.startswith(('.apiplan/', '.local/bin/')) for x in added), 'unexpected installer HOME write')
@@ -121,7 +125,10 @@ globalThis.fetch = ((input, init) => {
                 require(row.get('status') == 200 and row.get('content') == 'fixture-ok'
                         and row.get('upstream') == [{'path': '/responses', 'bearerMatches': True}],
                         'fresh fixture failed')
-            require(not marker.exists() and not network_marker.exists(), 'forbidden operation observed')
+            if marker.exists():
+                raise AssertionError('blocked program ran during probe: ' + marker.read_text().strip())
+            if network_marker.exists():
+                raise AssertionError('non-loopback fetch attempted during probe: ' + network_marker.read_text().strip())
             require(not (home / '.kimi-code').exists() and not (home / '.kimi').exists(), 'Kimi state appeared')
             auth_files = {x.name for x in auth.parent.iterdir() if not x.name.startswith('.proot-meta-file.')}
             require(auth_files == {'auth.json'}, 'unexpected Codex state')
