@@ -19,7 +19,7 @@ import java.util.List;
  */
 final class Migrations {
     /** Must equal LATEST in assets/migrate.sh. */
-    static final int ROOTFS_SCHEMA = 10;
+    static final int ROOTFS_SCHEMA = 11;
 
     static final String[] DESCRIPTIONS = {
             "",
@@ -33,6 +33,7 @@ final class Migrations {
             "code mode host",
             "Full package permissions",
             "open in the app (xdg-open)",
+            "open phone apps (mc-app)",
     };
     /** Steps that also run as each account's own user (after the root part). */
     private static boolean perAccount(int n) { return n == 5 || n == 7 || n == 8; }
@@ -113,6 +114,10 @@ final class Migrations {
                     Stages.changedPublic();
                     capture(Linux.sh(c, "sh /usr/local/lib/mobilecodex/migrate.sh host"));
                 }
+                // every launch (cheap, idempotent): mc-app + the AGENTS.md "you can open phone apps" block for EVERY
+                // account, including ones added after step 11 ran
+                capture(Linux.sh(c, "sh /usr/local/lib/mobilecodex/migrate.sh apps" + ids));
+                PhoneApps.publish(c);
                 status = "";
                 return null;
             } finally {
@@ -148,6 +153,16 @@ final class Migrations {
         } catch (Exception ignored) {}
         shim.setReadable(true, false);
         shim.setExecutable(true, false);
+        for (String a : new String[]{"mc-app", "agents-phone.md"}) { // installed by step 11 / `migrate.sh apps`
+            File f2 = new File(dir, a);
+            try (InputStream in = c.getAssets().open(a); OutputStream out = new FileOutputStream(f2)) {
+                byte[] b = new byte[8192];
+                int k;
+                while ((k = in.read(b)) > 0) out.write(b, 0, k);
+            } catch (Exception ignored) {}
+            f2.setReadable(true, false);
+            f2.setExecutable(true, false);
+        }
         dir.setReadable(true, false);
         dir.setExecutable(true, false);
     }

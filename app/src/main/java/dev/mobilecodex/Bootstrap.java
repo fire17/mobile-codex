@@ -105,6 +105,7 @@ final class Bootstrap {
         writeString(new File(root, "etc/resolv.conf"), "nameserver 1.1.1.1\nnameserver 8.8.8.8\n");
         writeString(new File(root, "etc/hosts"), "127.0.0.1 localhost\n::1 localhost\n");
         copyAsset(c, "mc-open", new File(root, "usr/local/bin/mc-open"), 0755);
+        copyAsset(c, "mc-app", new File(root, "usr/local/bin/mc-app"), 0755); // open phone apps
         copyAsset(c, "mobilecodex.sh", new File(root, "etc/profile.d/mobilecodex.sh"), 0644);
         // the guest has no browser: every "open" command is the mc-open shim (-> the app's in-app browser)
         for (String name : new String[]{"xdg-open", "sensible-browser", "x-www-browser", "www-browser"}) {

@@ -142,6 +142,7 @@ public class HistoryActivity extends Activity {
             case "url": return "🔗";
             case "media": return "🖼";
             case "folder": return "📁";
+            case "app": return "📱";
             default: return "📄";
         }
     }
@@ -150,6 +151,7 @@ public class HistoryActivity extends Activity {
     private static String shortTarget(Profile p, OpenHistory.Entry e) {
         String t = e.target;
         if (p != null && (t.equals(p.home()) || t.startsWith(p.home() + "/"))) return "~" + t.substring(p.home().length());
+        if (t.startsWith("app:")) return t.substring(4);
         int se = t.indexOf("://");
         return se >= 0 ? t.substring(se + 3) : t;
     }

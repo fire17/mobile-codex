@@ -32,6 +32,8 @@ final class Opener {
         if (t.isEmpty()) return;
         String low = t.toLowerCase(Locale.ROOT);
         if (low.startsWith("sandbox:")) { Ui.toast(c, "That link points into Codex's sandbox, not a real file or page"); return; }
+        if (low.startsWith("app:")) { PhoneApps.launch(c, p, t.substring(4).trim()); return; } // mc-app open <name>
+        if (OpenPath.isWeb(t) && AppMatch.appLink(t) && phone(c, t)) return; // wa.me & co: the real app, not a web page
         if (OpenPath.isWeb(t)) {
             String url = OpenPath.webUrl(t);
             String key = p == null ? null : OpenHistory.webKey(url);
@@ -44,11 +46,8 @@ final class Opener {
                 Ui.toast(c, "Not opened: " + clip(t));
                 return;
             }
-            try { // mailto:, tel:, geo:, market:, ...: whatever app handles it
-                c.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(t)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            } catch (Exception e) {
-                Ui.toast(c, "No app can open " + clip(t));
-            }
+            if (!AppMatch.phoneScheme(t)) { Ui.toast(c, "Not opened: " + clip(t)); return; }
+            if (!phone(c, t)) Ui.toast(c, "No app can open " + clip(t)); // mailto:, tel:, whatsapp:, spotify:, ...
             return;
         }
         if (p == null) { Ui.toast(c, "Open an account first: " + clip(t)); return; }
@@ -68,6 +67,18 @@ final class Opener {
         history(c).record(p.n, key, name, OpenHistory.kindOf(f.getName(), f.isDirectory()), System.currentTimeMillis());
         if (f.isFile() && !OpenPath.inBrowser(f.getName())) { OpenProvider.view(c, f, null); return; } // PDF, zip, docx, apk...
         BrowserActivity.openFile(c, p.n, rel, key);
+    }
+
+    /** ACTION_VIEW to whatever phone app handles t (never the in-app browser); false when no app takes it. */
+    private static boolean phone(Context c, String t) {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(t)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (i.resolveActivity(c.getPackageManager()) == null) return false;
+            c.startActivity(i);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /** Per-account open history in app-private storage (files/open-history/<n>.tsv). */

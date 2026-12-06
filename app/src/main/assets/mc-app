@@ -1,0 +1,31 @@
+#!/bin/sh
+# mc-app: open an app on the phone Mobile Codex runs on.
+#   mc-app list [filter]   installed apps (label TAB package), from $HOME/.mc-open/apps.tsv (written by the app)
+#   mc-app open <name>     open the app whose name or package matches (case-insensitive), e.g. mc-app open whatsapp
+# A request goes through the same per-account outbox as xdg-open: the app launches it (launcher intent only).
+d="${HOME:-/root}/.mc-open"; L="$d/apps.tsv"
+cmd="$1"; [ $# -gt 0 ] && shift
+case "$cmd" in
+  list|ls)
+    [ -s "$L" ] || { echo "mc-app: the app list is not ready yet (reopen Mobile Codex)" >&2; exit 1; }
+    if [ -n "$1" ]; then grep -i -- "$*" "$L"; else cat "$L"; fi ;;
+  open|start|launch)
+    q="$*"; [ -n "$q" ] || { echo "usage: mc-app open <app name or package>" >&2; exit 1; }
+    if [ -s "$L" ]; then
+      n=$(awk -F '\t' -v q="$q" 'BEGIN{q=tolower(q)} tolower($2)==q || tolower($1)==q {print; exit}' "$L")
+      [ -n "$n" ] || n=$(awk -F '\t' -v q="$q" 'BEGIN{q=tolower(q)} index(tolower($1),q)==1' "$L")
+      [ -n "$n" ] || n=$(awk -F '\t' -v q="$q" 'BEGIN{q=tolower(q)} index(tolower($1),q) || index(tolower($2),q)' "$L")
+      c=$(printf '%s\n' "$n" | grep -c .)
+      [ "$c" = 0 ] && { echo "mc-app: no app matches \"$q\" (see: mc-app list)" >&2; exit 1; }
+      [ "$c" -gt 1 ] && { echo "mc-app: \"$q\" matches several apps, use the exact name or package:" >&2; printf '%s\n' "$n" >&2; exit 2; }
+      q=$(printf '%s' "$n" | cut -f2)
+    fi
+    [ -d "$d" ] || mkdir -p -m 700 "$d" || { echo "mc-app: cannot create $d" >&2; exit 1; }
+    ts=$(date +%s%N 2>/dev/null)
+    case "$ts" in ''|*[!0-9]*|*000000000) ts="$(date +%s)000000000" ;; esac
+    r="$ts-$$"; i=0
+    while [ -e "$d/$r.req" ]; do i=$((i + 1)); r="$ts-$$-$i"; done
+    printf 'app:%s\n' "$q" > "$d/$r.tmp" && mv "$d/$r.tmp" "$d/$r.req" || { echo "mc-app: cannot write $d" >&2; exit 1; }
+    echo "opening on the phone: $q" ;;
+  *) echo "usage: mc-app list [filter] | mc-app open <app name or package>" >&2; exit 1 ;;
+esac

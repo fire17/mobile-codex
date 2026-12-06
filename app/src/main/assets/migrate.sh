@@ -10,7 +10,7 @@
 #   migrate.sh repair <N>          ownership repair of /home/codex<N>, as root     -> MC_ROOT_OK
 #   migrate.sh host                install/verify codex-code-mode-host next to codex -> MC_HOST_OK
 #   migrate.sh open [N...]         install the xdg-open shim (+ per-account outbox)   -> MC_OPEN_OK
-LATEST=10
+LATEST=11
 cmd="$1"; [ $# -gt 0 ] && shift
 
 ensure_user() {
@@ -136,6 +136,28 @@ install_open() {
   done
 }
 
+# Open phone apps: /usr/local/bin/mc-app (mc-app open whatsapp / mc-app list) + a managed block in each account's
+# $CODEX_HOME/AGENTS.md telling Codex it can. The block sits between markers; the user's own text is never touched.
+install_apps() {
+  SRC=/usr/local/lib/mobilecodex; B=/usr/local/bin
+  mkdir -p $B
+  if [ -s $SRC/mc-app ] && ! cmp -s $SRC/mc-app $B/mc-app; then cp -f $SRC/mc-app $B/mc-app.new && mv -f $B/mc-app.new $B/mc-app; fi
+  [ -s $B/mc-app ] || { echo "mc-app missing"; return 1; }
+  chown 0:0 $B/mc-app 2>/dev/null; chmod 755 $B/mc-app; meta_rec $B/mc-app 755 0
+  [ -s $SRC/agents-phone.md ] || { echo "agents-phone.md missing"; return 1; }
+  for N in "$@"; do
+    case "$N" in ''|*[!0-9]*) continue ;; esac; U=codex$N; H=/home/$U; ID=$((10000 + N))
+    [ -d $H/.codex ] || continue
+    A=$H/.codex/AGENTS.md
+    if [ -f $A ]; then
+      awk '/<!-- mobile-codex:phone BEGIN/{skip=1} !skip{print} /<!-- mobile-codex:phone END -->/{skip=0}' $A \
+        | awk 'NF{for(;b>0;b--)print "";print;next}{b++}' > $A.new  # drop the block + trailing blank lines
+    else : > $A.new; fi
+    { cat $A.new; [ -s $A.new ] && echo; cat $SRC/agents-phone.md; } > $A.tmp && mv -f $A.tmp $A; rm -f $A.new
+    chown $ID:$ID $A 2>/dev/null; chmod 600 $A; meta_rec $A 600 $ID
+  done
+}
+
 top_key() { # top_key <file> <key> <value>: add a top-level TOML key if missing (before any table)
   grep -qs "^$2[ =]" "$1" || { { echo "$2 = $3"; cat "$1"; } > "$1.new" && mv "$1.new" "$1"; }
 }
@@ -212,6 +234,8 @@ root)
      echo MC_STEP_OK ;;
   10) # open in the app: xdg-open/sensible-browser/x-www-browser/www-browser shim + every account's outbox
      install_open "$@" && echo MC_STEP_OK || echo "open shim not installed" ;;
+  11) # open phone apps: mc-app + the AGENTS.md block that tells Codex it can (also refreshed by `migrate.sh apps`)
+     install_open "$@" >/dev/null 2>&1; install_apps "$@" && echo MC_STEP_OK || echo "mc-app not installed" ;;
   5|7) # account steps run as each user; make sure the users exist and own their homes first
      for N in "$@"; do ensure_user "$N" >/dev/null 2>&1; repair "$N" >/dev/null 2>&1; done
      echo MC_STEP_OK ;;
@@ -239,5 +263,6 @@ user)
      echo MC_STEP_OK ;;
   *) echo MC_STEP_OK ;;
   esac ;;
+apps) install_apps "$@" && echo MC_APPS_OK ;;
 *) echo "usage: migrate.sh latest|root|user|create|adopt-root|repair" ;;
 esac
