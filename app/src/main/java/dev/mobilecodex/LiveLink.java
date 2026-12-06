@@ -79,8 +79,24 @@ final class LiveLink implements WsRpc.Listener {
             String h = capture(Linux.CODEX + " resume --help 2>&1 | grep -c -- --remote");
             resumeRemote = h.trim().startsWith("0") ? Boolean.FALSE : Boolean.TRUE;
         }
-        if (sockUp() && connect() == null) return null;           // a server of this account is already listening
+        // ONE app-server per account. The old code started a 2nd `app-server --listen` whenever ONE proxy connect
+        // failed (typical right after the app returns from the background) although the first server was still
+        // alive and still held every loaded thread's writer flock ($CODEX_HOME/thread-writer-locks/<id>.lock). The new
+        // server took over the control socket, so the TUI's `resume --remote` and the chat's thread/resume landed on
+        // it and failed with "already has an active writer" -> "This conversation is open in another app".
+        if (sockUp()) {
+            for (int i = 0; i < 4; i++) {                          // reattach to the server that already runs
+                if (connect() == null) return null;
+                closeClient();
+                Thread.sleep(800L * (i + 1));
+            }
+        }
         closeClient();
+        // Unreachable (wedged, or a stale socket): release every app-server of THIS account (literal PIDs, matched
+        // on its CODEX_HOME) so its thread locks go with it, BEFORE a new one may acquire them.
+        String olds = capture(SERVERS);
+        java.util.List<String> pids = LockScreen.pids(olds);
+        if (!pids.isEmpty()) capture(LockScreen.releaseScript(pids));
         stopServer();
         synchronized (srvLog) { srvLog.setLength(0); }
         Process s = Linux.userShellAs(svc, prof, "mkdir -p \"$CODEX_HOME\"; exec " + Linux.CODEX + " app-server --listen unix://").start();
@@ -220,6 +236,14 @@ final class LiveLink implements WsRpc.Listener {
         closeClient();
         stopServer();
     }
+
+    /**
+     * PIDs of this account's running `codex app-server --listen` processes, matched on CODEX_HOME in their environment
+     * (other accounts' servers never match). One "pid cmdline" per line.
+     */
+    static final String SERVERS = "h=\"${CODEX_HOME:-$HOME/.codex}\"; for p in /proc/[0-9]*; do "
+            + "c=$(tr '\\000' ' ' < $p/cmdline 2>/dev/null); case \"$c\" in *codex*app-server*--listen*) ;; *) continue;; esac; "
+            + "tr '\\000' '\\n' < $p/environ 2>/dev/null | grep -qx \"CODEX_HOME=$h\" && echo \"${p#/proc/} $c\"; done 2>/dev/null";
 
     private boolean sockUp() {
         return capture("test -S \"$(readlink -f \"${CODEX_HOME:-$HOME/.codex}/app-server-control/app-server-control.sock\" 2>/dev/null)\" && echo LIVE_UP").contains("LIVE_UP");

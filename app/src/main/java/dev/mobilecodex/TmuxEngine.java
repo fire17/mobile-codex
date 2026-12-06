@@ -226,15 +226,30 @@ final class TmuxEngine {
         ensure(() -> launch(c, sessionId, null, null));
     }
 
-    /** (Re)starts Codex for this conversation in its tmux session. */
+    /**
+     * (Re)starts Codex for this conversation in its tmux session. ONE OWNER PER THREAD: a live-capable conversation
+     * (Simple engine, live on, thread known) first (re)binds the thread on the account's live server and the TUI joins
+     * that server as a --remote client; an in-process `codex resume` (its own writer of the thread) is started only
+     * when the live server is unreachable. Before this, a restart after the app came back from the background (live
+     * link dropped -> c.live false) started `codex resume <id> --no-daemon` while the server still held the thread's
+     * writer lock -> Codex's "This conversation is open in another app" screen and every send pasted into it was lost.
+     */
     private void launch(CodexService.Conv c, String resumeArg, String model, String effort) {
+        if (c.sessionId != null && svc.liveAllowed(c) && svc.liveFor(c) != null) {
+            bindLive(c, tail(c.id), err -> { if (svc.convs.containsKey(c.id)) launchNow(c, resumeArg, model, effort); });
+            return;
+        }
+        launchNow(c, resumeArg, model, effort);
+    }
+
+    private void launchNow(CodexService.Conv c, String resumeArg, String model, String effort) {
         Tail t = tail(c.id);
         t.ready = false;
         t.appliedModel = model;
         t.appliedEffort = effort;
         // live: the TUI joins the thread on the account's shared app-server (never a 2nd writer of the same thread)
-        LiveLink link = c.live && c.sessionId != null ? svc.liveFor(c) : null;
-        t.remote = link != null && link.up();
+        LiveLink link = c.sessionId != null && svc.liveAllowed(c) ? svc.liveFor(c) : null;
+        t.remote = link != null && link.up() && c.live;
         String cmd = Linux.quote(t.remote ? link.tuiCommand(full ? PKG_DIR + "/bin/codex" : Linux.CODEX, c.sessionId) : codexCmd(model, effort, resumeArg));
         String name = sessionName(c.id);
         new Thread(() -> {
@@ -355,7 +370,7 @@ final class TmuxEngine {
                     if (c.nextModel != null) c.model = c.nextModel;
                     if (c.nextEffort != null) c.effort = c.nextEffort;
                     // the Terminal's TUI joins the same thread (after the turn started: the thread now has a rollout)
-                    if (!t.remote) main.postDelayed(() -> { if (c.live && svc.convs.containsKey(c.id)) launch(c, c.sessionId, null, null); }, 1200);
+                    if (!t.remote) main.postDelayed(() -> { if (c.live && svc.convs.containsKey(c.id)) launchNow(c, c.sessionId, null, null); }, 1200);
                 }
                 svc.refreshForeground();
                 svc.changedConv(c.id);
@@ -371,8 +386,24 @@ final class TmuxEngine {
         link.ensure(err -> {
             if (err != null) { cb.done(err); return; }
             if (c.live && c.sessionId != null && link.threads.get(c.sessionId) == c) { cb.done(null); return; }
-            // one writer per thread: a TUI that owns the thread in its own process stops before the server loads it
-            if (!t.remote) new Thread(() -> capture(TMUX + " respawn-pane -k -t " + sessionName(c.id) + " 'exec sleep 86400' 2>/dev/null")).start();
+            // one writer per thread: a TUI that owns the thread in its own process must be GONE (its flock released)
+            // before the server loads the thread. This used to run concurrently with thread/resume, so the resume
+            // could race the dying TUI and fail with "already has an active writer". Release first, then reacquire.
+            if (!t.remote) {
+                String name = sessionName(c.id);
+                new Thread(() -> {
+                    capture(TMUX + " respawn-pane -k -t " + name + " 'exec sleep 86400' 2>/dev/null; sleep 1");
+                    main.post(() -> resumeOnServer(c, link, cb));
+                }, "tmux-release").start();
+                return;
+            }
+            resumeOnServer(c, link, cb);
+        });
+    }
+
+    /** thread/resume (or thread/start) on the live server; the pane no longer owns the thread. Main thread. */
+    private void resumeOnServer(CodexService.Conv c, LiveLink link, LiveLink.Ready cb) {
+        {
             JSONObject p = new JSONObject();
             try {
                 p.put("cwd", prof == null ? "/root/work" : prof.workDir()).put("approvalPolicy", "never").put("sandbox", "danger-full-access");
@@ -381,6 +412,11 @@ final class TmuxEngine {
             } catch (Exception ignored) {}
             boolean resume = c.sessionId != null;
             link.call(resume ? "thread/resume" : "thread/start", p, (r, e2) -> {
+                if (e2 != null && e2.contains("already has an active writer")) {
+                    // another codex process owns the thread: the TUI will show the lock screen and lockGuard recovers it
+                    c.info("info", "Another Codex process holds this conversation; taking it back…");
+                    svc.changedConv(c.id);
+                }
                 if (e2 != null || r == null || r.optJSONObject("thread") == null) { cb.done(e2 == null ? "no thread" : e2); return; }
                 String id = r.optJSONObject("thread").optString("id");
                 if (!resume) { c.sessionId = id; Prefs.rememberSessionEngine(svc, id, c.engine); }
@@ -393,7 +429,7 @@ final class TmuxEngine {
                 svc.changedAll();
                 cb.done(null);
             });
-        });
+        }
     }
 
     /**
@@ -410,7 +446,7 @@ final class TmuxEngine {
                     c.info("info", "Live stream unavailable (" + Cards.clip(Cards.oneLine(err), 160) + "); following the session file instead.");
                 }
             }
-            launch(c, c.sessionId, null, null);
+            launchNow(c, c.sessionId, null, null);
         });
     }
 
