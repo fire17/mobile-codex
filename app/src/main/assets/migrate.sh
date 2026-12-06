@@ -120,16 +120,19 @@ root)
        repair "$N" | grep -q MC_ROOT_OK || ok=0
      done
      [ $ok = 1 ] && echo MC_STEP_OK || echo "user setup failed" ;;
-  4) # codex binary: refresh only when the latest release differs from the installed one
+  4) # codex binary: refresh only when the latest release differs from the installed one.
+     # Best effort: offline / rate-limited / failed download keeps the working binary and the chain goes on
+     # (a blocking step 4 used to stop every later migration at schema 3 on phones without GitHub API access).
      cur=$(/usr/local/bin/codex --version 2>/dev/null | awk '{print $NF}')
      tag=$(wget -qO- https://api.github.com/repos/openai/codex/releases/latest 2>/dev/null \
            | sed -n 's/.*"tag_name": *"rust-v\([^"]*\)".*/\1/p' | head -1)
-     if [ -z "$tag" ]; then echo "could not check the latest Codex version (offline?)"; exit 0; fi
-     if [ "$cur" != "$tag" ]; then
-       cd /tmp && rm -f c.tgz codex-aarch64-unknown-linux-musl \
-       && wget -q -O c.tgz https://github.com/openai/codex/releases/latest/download/codex-aarch64-unknown-linux-musl.tar.gz \
-       && tar xzf c.tgz && mv -f codex-aarch64-unknown-linux-musl /usr/local/bin/codex && chmod 755 /usr/local/bin/codex \
-       && rm -f c.tgz || { echo "Codex download failed"; exit 0; }
+     if [ -z "$tag" ]; then echo "could not check the latest Codex version (offline?); keeping codex $cur"
+     elif [ "$cur" != "$tag" ]; then
+       ( cd /tmp && rm -f c.tgz codex-aarch64-unknown-linux-musl \
+         && wget -q -O c.tgz https://github.com/openai/codex/releases/latest/download/codex-aarch64-unknown-linux-musl.tar.gz \
+         && tar xzf c.tgz && chmod 755 codex-aarch64-unknown-linux-musl && mv -f codex-aarch64-unknown-linux-musl /usr/local/bin/codex ) \
+         || echo "Codex download failed; keeping codex $cur"
+       rm -f /tmp/c.tgz /tmp/codex-aarch64-unknown-linux-musl
      fi
      echo "codex $(/usr/local/bin/codex --version 2>/dev/null)"
      echo MC_STEP_OK ;;

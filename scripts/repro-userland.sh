@@ -310,7 +310,9 @@ ls -la "$ROOT"/tmp/ | grep -i codex || true
 HOSTSOCK=$(ls -d "$ROOT"/tmp/codex-daemon-*/* 2>/dev/null | grep -v proot-meta | head -1)
 echo "host socket path: $HOSTSOCK (${#HOSTSOCK} chars; sun_path max 107)"
 echo "--- codex2 trying codex5's socket:"
-XS=$(pr 2 't=$(ls -d /tmp/codex-daemon-10005/* 2>/dev/null | head -1); echo "path=$t"; /usr/local/bin/codex app-server proxy --sock "$t" </dev/null 2>&1 | head -2')
+# codex2 cannot even list codex5's 0700 dir, so it is handed the exact socket path (as codex5 sees it)
+SOCK5=$(pr 5 'readlink -f $CODEX_HOME/app-server-control/app-server-control.sock' 2>/dev/null | tail -1)
+XS=$(pr 2 "echo path=$SOCK5; ls /tmp/codex-daemon-10005/ 2>&1 | head -1; timeout 10 /usr/local/bin/codex app-server proxy --sock '$SOCK5' </dev/null 2>&1 | head -2")
 echo "$XS"
 L1=fail; pr 5 'test -S "$(readlink -f $CODEX_HOME/app-server-control/app-server-control.sock)"' && kill -0 $APPSRV 2>/dev/null && L1=pass
 echo "L1 (codex app-server --listen unix:// binds under USERLAND proot as codex5): $L1"
@@ -318,16 +320,22 @@ PROBE=$(timeout 150 python3 "$GITHUB_WORKSPACE/scripts/live-probe.py" "$WORK/asu
 echo "$PROBE"
 L2=fail; grep -q '^L2 .*: pass' <<<"$PROBE" && L2=pass
 L3=fail; grep -q '^L3 .*: pass' <<<"$PROBE" && L3=pass
-L5=fail; grep -qiE "denied|not permitted|refused|no such" <<<"$XS" && ! grep -q '"jsonrpc"' <<<"$XS" && L5=pass
+L5=fail; [ -n "$SOCK5" ] && grep -qiE "denied|not permitted|refused|no such|failed to connect" <<<"$XS" && ! grep -q '"jsonrpc"' <<<"$XS" && L5=pass
 echo "L5 (codex2 cannot connect to codex5's app-server socket): $L5"
 # the real TUI as a client of the same server (tmux, as codex5): it must start and not error out
-pr 5 'tmux -S /tmp/mc-tmux-5.sock -f /dev/null new-session -d -s live -x 120 -y 40 "/usr/local/bin/codex --remote unix:// 2>&1; echo TUI-EXITED rc=\$?; sleep 30"' 2>&1 | head -3
+# a long-lived tmux server like the app's holder (tmux -D in its own proot): a server started by a short pr call
+# dies with that proot (--kill-on-exit)
+bash "$WORK/asuser.sh" 5 'exec tmux -S /tmp/mc-tmux-5.sock -f /dev/null -D' </dev/null >/dev/null 2>&1 &
+TMUXH=$!
+for i in $(seq 1 20); do pr 5 'tmux -S /tmp/mc-tmux-5.sock list-sessions' >/dev/null 2>&1 && break; pr 5 'tmux -S /tmp/mc-tmux-5.sock display -p ok' 2>/dev/null | grep -q ok && break; sleep 0.3; done
+pr 5 'tmux -S /tmp/mc-tmux-5.sock new-session -d -s live -x 120 -y 40 "/usr/local/bin/codex --remote unix:// 2>&1; echo TUI-EXITED rc=\$?; sleep 30"' 2>&1 | head -3
 sleep 12
 PANE=$(pr 5 'tmux -S /tmp/mc-tmux-5.sock capture-pane -p -t live 2>&1 | grep -v "^\s*$" | tail -15')
 echo "--- TUI --remote pane:"; echo "$PANE" | cut -c1-140
 L4=fail; grep -q "TUI-EXITED" <<<"$PANE" || { grep -qiE "codex|›|ask|trust|model" <<<"$PANE" && L4=pass; }
 echo "L4 (codex --remote unix:// TUI starts against the shared server): $L4"
-pr 5 'tmux -S /tmp/mc-tmux-5.sock kill-server 2>/dev/null' || true
+pr 5 'tmux -S /tmp/mc-tmux-5.sock kill-server 2>/dev/null' </dev/null >/dev/null 2>&1 || true
+kill $TMUXH 2>/dev/null; timeout 5 tail --pid=$TMUXH -f /dev/null 2>/dev/null || kill -9 $TMUXH 2>/dev/null || true
 # stop the server inside the account first (its guest pid, then any leftover codex5 app-server), then the wrapper; bounded waits only
 pr 5 'kill -TERM "$(cat $HOME/.tmp/appsrv.pid 2>/dev/null)" 2>/dev/null; sleep 1; pkill -TERM -u codex5 -f "codex app-server" 2>/dev/null; true' </dev/null >/dev/null 2>&1 || true
 kill $APPSRV 2>/dev/null

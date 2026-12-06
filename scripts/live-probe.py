@@ -243,6 +243,10 @@ try:
     tid = (start.get("thread") or {}).get("id")
     print("client A thread/start -> %s" % tid)
 
+    # a thread has no rollout until its first turn: a 2nd subscriber can only thread/resume after that
+    # (0.174.0: "no rollout found for thread id"), so A runs turn 1 first, B joins, then A runs turn 2.
+    A.call("turn/start", {"threadId": tid, "input": [{"type": "text", "text": "first"}]})
+    A.drain("turn/completed", 60)
     B = Client("B")
     B.init()
     loaded = B.call("thread/loaded/list", {})
