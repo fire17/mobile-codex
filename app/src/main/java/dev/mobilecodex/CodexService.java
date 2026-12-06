@@ -74,6 +74,7 @@ public class CodexService extends Service implements AppServer.Handler {
         boolean live;                   // events arrive from the shared app-server (live stream)
         long lastActivity = System.currentTimeMillis();
         long tokensTotal, contextWindow;
+        long contextTokens;             // latest turn's tokens in the context window (last usage, NOT the cumulative total)
         boolean loaded, expanded;
         final List<Item> items = new ArrayList<>();
         final Map<String, Item> byId = new LinkedHashMap<>();

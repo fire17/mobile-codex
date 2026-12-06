@@ -345,11 +345,8 @@ public class ChatActivity extends Activity implements CodexService.Listener {
             case "error": base = "✗ " + (c.lastError == null ? "error" : Cards.humanError(c.lastError)[0]); break;
             default: base = "";
         }
-        if (c.tokensTotal > 0) {
-            String t = String.format(java.util.Locale.US, "%,d tokens", c.tokensTotal);
-            if (c.contextWindow > 0) t += " · " + (100 * c.tokensTotal / Math.max(1, c.contextWindow)) + "% ctx";
-            base = base.isEmpty() ? t : base + "  ·  " + t;
-        }
+        String t = Cards.statusTokens(c.tokensTotal, c.contextTokens, c.contextWindow);   // ctx% from the latest turn, clamped
+        if (!t.isEmpty()) base = base.isEmpty() ? t : base + "  ·  " + t;
         return base;
     }
 

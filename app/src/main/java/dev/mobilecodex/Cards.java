@@ -252,10 +252,37 @@ final class Cards {
         }
     }
 
-    /** Token usage line: "12,345 tokens · 5% ctx (in 12,000 · out 345)". */
-    static String tokensLine(long total, long input, long output, long ctx) {
+    /** Tokens the latest turn occupies in the context window: its total (input incl. cached + output), else in+out. */
+    static long contextUsed(long lastTotal, long lastIn, long lastOut) {
+        return lastTotal > 0 ? lastTotal : Math.max(0, lastIn) + Math.max(0, lastOut);
+    }
+
+    /** Context fill in whole percent, clamped to 0..100 (cumulative totals can exceed the window; context can't). */
+    static int ctxPercent(long used, long window) {
+        if (window <= 0 || used <= 0) return 0;
+        return (int) Math.max(0, Math.min(100, 100 * used / window));
+    }
+
+    /** "999" / "12.3K" / "1.0M" */
+    static String shortCount(long n) {
+        if (n < 1000) return String.valueOf(n);
+        if (n < 1_000_000) return String.format(java.util.Locale.US, "%.1fK", n / 1000.0);
+        return String.format(java.util.Locale.US, "%.1fM", n / 1_000_000.0);
+    }
+
+    /** Chat status line tail: "45,000 ctx · 17% · 1.0M total" (ctx = latest turn; total = whole conversation). */
+    static String statusTokens(long total, long ctxUsed, long window) {
+        if (total <= 0 && ctxUsed <= 0) return "";
+        if (window > 0 && ctxUsed > 0)
+            return String.format(java.util.Locale.US, "%,d ctx · %d%%", ctxUsed, ctxPercent(ctxUsed, window))
+                    + (total > ctxUsed ? " · " + shortCount(total) + " total" : "");
+        return String.format(java.util.Locale.US, "%,d tokens", total);
+    }
+
+    /** Token usage line: "12,345 tokens · 5% ctx (in 12,000 · out 345)". ctx% = the latest turn's context use / window. */
+    static String tokensLine(long total, long input, long output, long ctx, long ctxUsed) {
         StringBuilder sb = new StringBuilder(String.format(java.util.Locale.US, "%,d tokens", total));
-        if (ctx > 0) sb.append(" · ").append(100 * total / Math.max(1, ctx)).append("% ctx");
+        if (ctx > 0) sb.append(" · ").append(ctxPercent(ctxUsed > 0 ? ctxUsed : input + output, ctx)).append("% ctx");
         if (input > 0 || output > 0) sb.append(String.format(java.util.Locale.US, " (in %,d · out %,d)", input, output));
         return sb.toString();
     }

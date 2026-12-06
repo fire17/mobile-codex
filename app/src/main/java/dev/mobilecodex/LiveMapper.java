@@ -173,9 +173,10 @@ final class LiveMapper {
     static void tokens(CodexService.Conv c, String turn, JSONObject total, JSONObject last, String kTot, String kIn, String kOut, String kCached, String kReason) {
         if (total == null && last == null) return;
         JSONObject l = last != null ? last : total;
+        if (last != null) c.contextTokens = Cards.contextUsed(last.optLong(kTot), last.optLong(kIn), last.optLong(kOut));
         CodexService.Item it = c.item("tok-" + turn, "tokens");
         long tot = c.tokensTotal > 0 ? c.tokensTotal : total == null ? l.optLong(kTot) : total.optLong(kTot);
-        it.title = Cards.tokensLine(tot, l.optLong(kIn), l.optLong(kOut), c.contextWindow);
+        it.title = Cards.tokensLine(tot, l.optLong(kIn), l.optLong(kOut), c.contextWindow, c.contextTokens);
         it.text.setLength(0);
         it.text.append(String.format(java.util.Locale.US, "this turn: %,d in (%,d cached) · %,d out (%,d reasoning) · %,d total",
                 l.optLong(kIn), l.optLong(kCached), l.optLong(kOut), l.optLong(kReason), l.optLong(kTot)));
