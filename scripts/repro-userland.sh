@@ -298,7 +298,8 @@ pr 5 'chmod 600 $HOME/.codex/config.toml'
 echo "--- codex --version / help (listen, remote, proxy)"
 pr 5 '/usr/local/bin/codex --version; /usr/local/bin/codex app-server --help 2>&1 | grep -iE "listen|unix|proxy|stdio" | head -8; /usr/local/bin/codex --help 2>&1 | grep -iE "remote|no-daemon" | head -6; /usr/local/bin/codex app-server proxy --help 2>&1 | head -6'
 # the supervised server (foreground, as the account, like CodexService would run it)
-bash "$WORK/asuser.sh" 5 'exec /usr/local/bin/codex app-server --listen unix://' > "$OUT/app-server-live.txt" 2>&1 &
+# guest pid recorded so the server itself (not just the wrapper) can be stopped; stdin/stdout/stderr never shared with the step
+bash "$WORK/asuser.sh" 5 'echo $$ > $HOME/.tmp/appsrv.pid; exec /usr/local/bin/codex app-server --listen unix://' </dev/null > "$OUT/app-server-live.txt" 2>&1 &
 APPSRV=$!
 for i in $(seq 1 40); do
   pr 5 'test -S "$(readlink -f $CODEX_HOME/app-server-control/app-server-control.sock 2>/dev/null)"' 2>/dev/null && break; sleep 0.5; done
@@ -327,7 +328,10 @@ echo "--- TUI --remote pane:"; echo "$PANE" | cut -c1-140
 L4=fail; grep -q "TUI-EXITED" <<<"$PANE" || { grep -qiE "codex|›|ask|trust|model" <<<"$PANE" && L4=pass; }
 echo "L4 (codex --remote unix:// TUI starts against the shared server): $L4"
 pr 5 'tmux -S /tmp/mc-tmux-5.sock kill-server 2>/dev/null' || true
-kill $APPSRV 2>/dev/null; wait $APPSRV 2>/dev/null
+# stop the server inside the account first (its guest pid, then any leftover codex5 app-server), then the wrapper; bounded waits only
+pr 5 'kill -TERM "$(cat $HOME/.tmp/appsrv.pid 2>/dev/null)" 2>/dev/null; sleep 1; pkill -TERM -u codex5 -f "codex app-server" 2>/dev/null; true' </dev/null >/dev/null 2>&1 || true
+kill $APPSRV 2>/dev/null
+timeout 10 tail --pid=$APPSRV -f /dev/null 2>/dev/null || kill -9 $APPSRV 2>/dev/null || true
 echo "--- app-server log tail:"; tail -15 "$OUT/app-server-live.txt" | cut -c1-220
 echo "LIVE: L1=$L1 L2=$L2 L3=$L3 L4=$L4 L5=$L5"
 echo "::endgroup::"
