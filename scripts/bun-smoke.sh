@@ -36,8 +36,10 @@ pr() { local who="$1"; shift; local args=("$PROOT" --kill-on-exit --link2symlink
     PATH=/usr/local/bin:/usr/bin:/bin)
   if [ "$who" = root ]; then args+=(/bin/sh -c "$*"); else args+=(/bin/sh -c "umask 077; $*"); fi; "${args[@]}"; }
 
-pr root 'apk add -q libstdc++ libgcc >/dev/null 2>&1; U=codex1; H=/home/codex1; addgroup -g 10001 $U; adduser -D -h $H -s /bin/sh -u 10001 -G $U $U; mkdir -p $H/.codex $H/.tmp; chown -R 10001:10001 $H; chmod 700 $H; echo user-ok'
-for f in home "home/codex1"; do :; done
+# bun (musl) links libstdc++/libgcc: the app's rootfs installs them the same way (apk, as root)
+pr root 'apk update -q && apk add -q libstdc++ libgcc' 2>&1 | tail -3
+[ -e "$ROOT/usr/lib/libstdc++.so.6" ] || { echo "B0 FAIL libstdc++ not installed"; exit 1; }; echo "B0 PASS libstdc++ + libgcc installed"
+pr root 'U=codex1; H=/home/codex1; addgroup -g 10001 $U; adduser -D -h $H -s /bin/sh -u 10001 -G $U $U; mkdir -p $H/.codex $H/.tmp; chown -R 10001:10001 $H; chmod 700 $H; echo user-ok'
 printf '755\n0\n0\n' > "$ROOT/.proot-meta-file.home"; printf '700\n10001\n10001\n' > "$ROOT/home/.proot-meta-file.codex1"
 for d in .codex .tmp; do printf '700\n10001\n10001\n' > "$ROOT/home/codex1/.proot-meta-file.$d"; done
 # synthetic fixture only (not a real token)
