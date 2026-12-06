@@ -9,7 +9,8 @@
 #   migrate.sh adopt-root          move the pre-accounts /root login into codex1  -> MC_OK uid:gid
 #   migrate.sh repair <N>          ownership repair of /home/codex<N>, as root     -> MC_ROOT_OK
 #   migrate.sh host                install/verify codex-code-mode-host next to codex -> MC_HOST_OK
-LATEST=9
+#   migrate.sh open [N...]         install the xdg-open shim (+ per-account outbox)   -> MC_OPEN_OK
+LATEST=10
 cmd="$1"; [ $# -gt 0 ] && shift
 
 ensure_user() {
@@ -116,6 +117,25 @@ install_host() {
   [ $ok = 1 ]
 }
 
+# Open in the app: the guest has no browser. /usr/local/bin/mc-open (shipped next to this script, also written by the
+# app on every launch) is xdg-open, sensible-browser, x-www-browser, www-browser and $BROWSER: it drops a request into
+# $HOME/.mc-open/<ns>.req, which the app opens in its in-app browser (only files inside that account's own home).
+install_open() {
+  SRC=/usr/local/lib/mobilecodex/mc-open; B=/usr/local/bin
+  mkdir -p $B
+  if [ -s $SRC ] && ! cmp -s $SRC $B/mc-open; then cp -f $SRC $B/mc-open.new && mv -f $B/mc-open.new $B/mc-open; fi
+  [ -s $B/mc-open ] || { echo "mc-open shim missing"; return 1; }
+  chown 0:0 $B/mc-open 2>/dev/null; chmod 755 $B/mc-open; meta_rec $B/mc-open 755 0
+  for l in xdg-open sensible-browser x-www-browser www-browser; do
+    [ "$(readlink $B/$l 2>/dev/null)" = mc-open ] || { rm -f $B/$l; ln -s mc-open $B/$l; }
+  done
+  for N in "$@"; do
+    case "$N" in ''|*[!0-9]*) continue ;; esac; U=codex$N; H=/home/$U; ID=$((10000 + N))
+    [ -d $H ] || continue
+    mkdir -p $H/.mc-open && chown $ID:$ID $H/.mc-open 2>/dev/null; chmod 700 $H/.mc-open; meta_rec $H/.mc-open 700 $ID
+  done
+}
+
 top_key() { # top_key <file> <key> <value>: add a top-level TOML key if missing (before any table)
   grep -qs "^$2[ =]" "$1" || { { echo "$2 = $3"; cat "$1"; } > "$1.new" && mv "$1.new" "$1"; }
 }
@@ -139,6 +159,7 @@ adopt-root)
   finish_user ;;
 repair) repair "$1" ;;
 host) install_host && echo MC_HOST_OK ;;
+open) install_open "$@" && echo MC_OPEN_OK ;;
 root)
   n=$1; shift
   case "$n" in
@@ -189,6 +210,8 @@ root)
      for d in /home/codex*; do [ -d "$d" ] || continue; N=${d#/home/codex}; case "$N" in ''|*[!0-9]*) continue ;; esac
        H=$d; exec_packages; done
      echo MC_STEP_OK ;;
+  10) # open in the app: xdg-open/sensible-browser/x-www-browser/www-browser shim + every account's outbox
+     install_open "$@" && echo MC_STEP_OK || echo "open shim not installed" ;;
   5|7) # account steps run as each user; make sure the users exist and own their homes first
      for N in "$@"; do ensure_user "$N" >/dev/null 2>&1; repair "$N" >/dev/null 2>&1; done
      echo MC_STEP_OK ;;

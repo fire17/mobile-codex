@@ -227,6 +227,7 @@ public class CodexService extends Service implements AppServer.Handler {
         Linux.loadStrict(this);
         exec = new ExecEngine(this);
         exec.refreshPast();
+        OpenOutbox.start(this); // xdg-open in the guest -> in-app browser
         // stage 2/3 state lives in Stages (process-wide); resume background preparation from the service too
         if (Linux.codexBin(this).exists()) Stages.startBackground(this);
     }

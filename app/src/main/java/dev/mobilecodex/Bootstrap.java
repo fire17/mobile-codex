@@ -106,12 +106,18 @@ final class Bootstrap {
         writeString(new File(root, "etc/hosts"), "127.0.0.1 localhost\n::1 localhost\n");
         copyAsset(c, "mc-open", new File(root, "usr/local/bin/mc-open"), 0755);
         copyAsset(c, "mobilecodex.sh", new File(root, "etc/profile.d/mobilecodex.sh"), 0644);
-        File xdg = new File(root, "usr/local/bin/xdg-open");
-        try {
-            try { Os.remove(xdg.getPath()); } catch (ErrnoException ignored) {}
-            Os.symlink("mc-open", xdg.getPath());
-        } catch (ErrnoException e) {
-            throw new IOException("symlink xdg-open: " + e.getMessage());
+        // the guest has no browser: every "open" command is the mc-open shim (-> the app's in-app browser)
+        for (String name : new String[]{"xdg-open", "sensible-browser", "x-www-browser", "www-browser"}) {
+            File link = new File(root, "usr/local/bin/" + name);
+            try {
+                String cur = null;
+                try { cur = Os.readlink(link.getPath()); } catch (ErrnoException ignored) {}
+                if ("mc-open".equals(cur)) continue;
+                try { Os.remove(link.getPath()); } catch (ErrnoException ignored) {}
+                Os.symlink("mc-open", link.getPath());
+            } catch (ErrnoException e) {
+                throw new IOException("symlink " + name + ": " + e.getMessage());
+            }
         }
     }
 

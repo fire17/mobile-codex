@@ -1,3 +1,30 @@
 #!/bin/sh
-# Hands a URL to the Mobile Codex app, which opens it in its in-app browser.
-printf '%s' "$1" > /tmp/.mc-open-url
+# xdg-open / sensible-browser / x-www-browser / www-browser / $BROWSER for Mobile Codex.
+# The guest has no browser: hand the target to the app, which opens it in its in-app browser.
+#   URL (http/https/...)  -> passed through
+#   file:///abs or path   -> absolute guest path (relative paths resolve against $PWD)
+# Request = one line in $HOME/.mc-open/<epoch_ns>.req (dir 0700, owned by this account). The app only ever opens
+# files inside the requesting account's own home.
+t="$1"
+[ -n "$t" ] || { echo "usage: xdg-open <file|url>" >&2; exit 1; }
+case "$t" in
+  https://auth.openai.com/*) # codex login: the sign-in flow (LoginService / Terminal) watches this marker
+    printf '%s' "$t" > /tmp/.mc-open-url; echo "opened in Mobile Codex: $t"; exit 0 ;;
+esac
+case "$t" in
+  file://localhost/*) t="${t#file://localhost}" ;;
+  file:///*) t="${t#file://}" ;;
+  file:/*) t="${t#file:}" ;;
+esac
+case "$t" in
+  /*) ;;
+  [A-Za-z]*:*) case "${t%%:*}" in *[!A-Za-z0-9+.-]*) t="$PWD/$t" ;; esac ;; # scheme:... = URL, kept as is
+  *) t="$PWD/$t" ;;
+esac
+d="${HOME:-/root}/.mc-open"
+[ -d "$d" ] || mkdir -p -m 700 "$d" || { echo "xdg-open: cannot create $d" >&2; exit 1; }
+ts=$(date +%s%N 2>/dev/null)
+case "$ts" in ''|*[!0-9]*) ts="$(date +%s)$(printf '%09d' $$)" ;; esac
+printf '%s\n' "$t" > "$d/$ts.tmp" && mv -f "$d/$ts.tmp" "$d/$ts.req" || { echo "xdg-open: cannot write $d" >&2; exit 1; }
+echo "opened in Mobile Codex: $t"
+exit 0

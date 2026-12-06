@@ -19,7 +19,7 @@ import java.util.List;
  */
 final class Migrations {
     /** Must equal LATEST in assets/migrate.sh. */
-    static final int ROOTFS_SCHEMA = 9;
+    static final int ROOTFS_SCHEMA = 10;
 
     static final String[] DESCRIPTIONS = {
             "",
@@ -32,6 +32,7 @@ final class Migrations {
             "account folders",
             "code mode host",
             "Full package permissions",
+            "open in the app (xdg-open)",
     };
     /** Steps that also run as each account's own user (after the root part). */
     private static boolean perAccount(int n) { return n == 5 || n == 7 || n == 8; }
@@ -139,6 +140,14 @@ final class Migrations {
         } catch (Exception ignored) {}
         f.setReadable(true, false);
         f.setExecutable(true, false);
+        File shim = new File(dir, "mc-open"); // the xdg-open shim, installed into /usr/local/bin by step 10
+        try (InputStream in = c.getAssets().open("mc-open"); OutputStream out = new FileOutputStream(shim)) {
+            byte[] b = new byte[8192];
+            int n;
+            while ((n = in.read(b)) > 0) out.write(b, 0, n);
+        } catch (Exception ignored) {}
+        shim.setReadable(true, false);
+        shim.setExecutable(true, false);
         dir.setReadable(true, false);
         dir.setExecutable(true, false);
     }

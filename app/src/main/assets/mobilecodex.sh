@@ -1,6 +1,6 @@
 # Mobile Codex shell environment (root, or an account's own Linux user codex<N>)
 export HOME="${HOME:-/root}"
-export BROWSER=/usr/local/bin/mc-open
+export BROWSER=/usr/local/bin/xdg-open
 export TERM=xterm-256color
 export COLORTERM=truecolor
 export LANG=C.UTF-8

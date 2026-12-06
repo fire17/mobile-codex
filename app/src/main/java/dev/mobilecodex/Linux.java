@@ -141,7 +141,7 @@ final class Linux {
             cmd.addAll(Arrays.asList("HOME=" + p.home(), "USER=" + p.user(), "LOGNAME=" + p.user(),
                     "CODEX_HOME=" + p.codexHome(), "TMPDIR=" + p.home() + "/.tmp"));
         }
-        cmd.addAll(Arrays.asList("TERM=" + term, "LANG=C.UTF-8", "PATH=" + PATH, "BROWSER=/usr/local/bin/mc-open"));
+        cmd.addAll(Arrays.asList("TERM=" + term, "LANG=C.UTF-8", "PATH=" + PATH, "BROWSER=/usr/local/bin/xdg-open"));
         if ("dumb".equals(term)) cmd.add("NO_COLOR=1");
         // codex uses rustls with native roots (rustls-native-certs), which honors SSL_CERT_FILE.
         if (new File(root, "etc/ssl/certs/ca-certificates.crt").exists()) {
