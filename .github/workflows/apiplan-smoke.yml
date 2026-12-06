@@ -5,7 +5,8 @@ on:
   push:
     branches: [mobile-codex-api-plan]
     paths:
-      - vendor/apiplan/**
+      - app/src/main/assets/apiplan-source.tar
+      - app/src/main/assets/migrate.sh
       - scripts/apiplan-phone-fixture.py
       - scripts/apiplan-proot-check.sh
       - scripts/bun-smoke.sh
@@ -22,4 +23,4 @@ jobs:
           persist-credentials: false
       - name: Exact APIPlan candidate in musl proot as two synthetic accounts
         run: |
-          APIPLAN_TAR="$PWD/vendor/apiplan/source.tar" OUT="$PWD/apiplan-out" bash scripts/bun-smoke.sh
+          APIPLAN_TAR="$PWD/app/src/main/assets/apiplan-source.tar" OUT="$PWD/apiplan-out" bash scripts/bun-smoke.sh

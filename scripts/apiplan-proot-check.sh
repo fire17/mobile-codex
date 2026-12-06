@@ -5,8 +5,9 @@ APIPLAN_TREE=4ba734f3e56c90a98fbe7f1cf07fcdefcb48f744
 APIPLAN_SHA=20988ca69403d0135e532ce25781e1a62b86720c1a25b57dadec1fd9beef78c4
 printf '%s  %s\n' "$APIPLAN_SHA" "$APIPLAN_TAR" | sha256sum -c -
 echo "AP_SOURCE tree=$APIPLAN_TREE sha256=$APIPLAN_SHA"
-# Verify all member paths/types before extracting the exact source-only tree into a NEW directory.
-python3 -I - "$APIPLAN_TAR" "$ROOT/opt/apiplan" <<'PY'
+# Verify all member paths/types (independent Python check), extracting into a SCRATCH directory as the reference copy.
+REF="$WORK/apiplan-ref"
+python3 -I - "$APIPLAN_TAR" "$REF" <<'PY'
 import sys,tarfile
 from pathlib import Path,PurePosixPath
 archive,destination=sys.argv[1:]
@@ -20,22 +21,23 @@ with tarfile.open(archive) as tf:
         assert m.isfile() or m.isdir(), 'special archive member refused'
     tf.extractall(dest,filter='data')
 PY
-# Root-owned, non-writable source in both the USERLAND ownership model and the kernel.
-# Ownership records first: they live inside the source directories, which are made read-only after.
-python3 -I - "$ROOT" <<'PY'
-from pathlib import Path
-import sys
-root=Path(sys.argv[1])
-for p in [root/'opt',*list((root/'opt').rglob('*'))]:
-    if p.name.startswith('.proot-meta-file.'):continue
-    mode='555' if p.is_dir() else '444'
-    (p.parent/('.proot-meta-file.'+p.name)).write_text(mode+'\n0\n0\n')
-PY
-find "$ROOT/opt/apiplan" -type f -exec chmod 444 {} +
-find "$ROOT/opt/apiplan" -type d -exec chmod 555 {} +
+# The PHONE path: the app copies the APK asset next to migrate.sh and runs `migrate.sh apiplan` as root (step 12).
+cp "$APIPLAN_TAR" "$ROOT/usr/local/lib/mobilecodex/apiplan-source.tar"; chmod 644 "$ROOT/usr/local/lib/mobilecodex/apiplan-source.tar"
+A1=$(pr root 'sh /usr/local/lib/mobilecodex/migrate.sh apiplan' 2>&1 | tail -2); echo "$A1"
+echo "$A1" | grep -q MC_APIPLAN_OK && echo "AP_MIGRATE PASS migrate.sh apiplan unpacked /opt/apiplan" || { echo "AP_MIGRATE FAIL: $A1"; exit 1; }
+A2=$(pr root 'sh /usr/local/lib/mobilecodex/migrate.sh apiplan' 2>&1 | tail -2)
+echo "$A2" | grep -q 'apiplan present' && echo "AP_MIGRATE_IDEMPOTENT PASS" || { echo "AP_MIGRATE_IDEMPOTENT FAIL: $A2"; exit 1; }
+# A tampered copy is refused and never replaces what is installed.
+cp "$APIPLAN_TAR" "$WORK/bad.tar"; printf x >> "$WORK/bad.tar"; cp "$WORK/bad.tar" "$ROOT/usr/local/lib/mobilecodex/apiplan-source.tar"
+mv "$ROOT/opt/apiplan.sha" "$WORK/apiplan.sha.keep"
+A3=$(pr root 'sh /usr/local/lib/mobilecodex/migrate.sh apiplan' 2>&1 | tail -2)
+mv "$WORK/apiplan.sha.keep" "$ROOT/opt/apiplan.sha"; cp "$APIPLAN_TAR" "$ROOT/usr/local/lib/mobilecodex/apiplan-source.tar"
+echo "$A3" | grep -q 'checksum mismatch, refused' && [ -f "$ROOT/opt/apiplan/install.sh" ] \
+  && echo "AP_TAMPER_REFUSED PASS" || { echo "AP_TAMPER_REFUSED FAIL: $A3"; exit 1; }
 # Fingerprint original source files, excluding proot's ownership records.
-source_fingerprint() {
-  python3 -I - "$ROOT/opt/apiplan" <<'PY'
+source_fingerprint() { source_fingerprint_of "$ROOT/opt/apiplan"; }
+source_fingerprint_of() {
+  python3 -I - "$1" <<'PY'
 from pathlib import Path
 import hashlib,sys
 root=Path(sys.argv[1]);h=hashlib.sha256()
@@ -46,6 +48,11 @@ print(h.hexdigest())
 PY
 }
 SOURCE_BEFORE=$(source_fingerprint)
+[ "$SOURCE_BEFORE" = "$(source_fingerprint_of "$REF")" ] && echo 'AP_CONTENT PASS /opt/apiplan == reviewed export' \
+  || { echo 'AP_CONTENT FAIL'; exit 1; }
+for x in install.sh bin src; do
+  m=$(sed -n 1p "$ROOT/opt/apiplan/.proot-meta-file.$x"); [ "$m" = 444 ] || [ "$m" = 555 ] || { echo "AP_META FAIL $x $m"; exit 1; }
+done; echo 'AP_META PASS root-owned read-only records'
 # Python is a CI-only fixture dependency, not a production APIPlan dependency.
 pr root 'apk add -q python3' > "$OUT/apiplan-python-install.txt" 2>&1
 pr root 'U=codex2; H=/home/codex2; addgroup -g 10002 $U; adduser -D -h $H -s /bin/sh -u 10002 -G $U $U; mkdir -p $H/.codex $H/.tmp; chown -R 10002:10002 $H; chmod 700 $H'
@@ -71,4 +78,23 @@ if pr 2 'ls /home/codex1/.apiplan >/dev/null 2>&1'; then echo 'AP_CROSS_STATE FA
 echo 'AP_CROSS_STATE PASS codex2 cannot list codex1 state'
 if pr 2 'printf x >> /home/codex1/.local/bin/apiplan 2>/dev/null'; then echo 'AP_CROSS_SHIM FAIL'; exit 1; fi
 echo 'AP_CROSS_SHIM PASS codex2 cannot modify codex1 shim'
+# The PHONE path per account: `migrate.sh user 12` as the account itself (what Migrations.java runs).
+for n in 1 2; do
+  # start from no APIPlan state at all, so step 12 alone must produce the commands (disposable CI accounts only)
+  pr "$n" 'rm -rf "$HOME/.apiplan" "$HOME/.local/bin"'
+  [ ! -e "$ROOT/home/codex$n/.local/bin/apiplan" ] || { echo "AP_USER12 FAIL could not reset codex$n"; exit 1; }
+  b=$(sha256sum "$ROOT/home/codex$n/.codex/auth.json" | cut -d' ' -f1)
+  U=$(pr "$n" 'sh /usr/local/lib/mobilecodex/migrate.sh user 12' 2>&1 | tail -2); echo "$U"
+  echo "$U" | grep -q "apiplan installed for codex$n" && echo "$U" | grep -q MC_STEP_OK \
+    && [ -f "$ROOT/home/codex$n/.apiplan/.mc-source-sha" ] && [ -f "$ROOT/home/codex$n/.local/bin/apiplan" ] \
+    || { echo "AP_USER12 FAIL codex$n"; exit 1; }
+  [ "$(sha256sum "$ROOT/home/codex$n/.codex/auth.json" | cut -d' ' -f1)" = "$b" ] || { echo "AP_USER12 FAIL auth changed codex$n"; exit 1; }
+  [ ! -e "$ROOT/home/codex$n/.kimi" ] && [ ! -e "$ROOT/home/codex$n/.kimi-code" ] || { echo "AP_USER12 FAIL kimi codex$n"; exit 1; }
+  [ "$(pr "$n" 'command -v apiplan' 2>&1 | tail -1)" = "/home/codex$n/.local/bin/apiplan" ] || [ "$(pr "$n" 'PATH="$PATH:$HOME/.local/bin" command -v apiplan' 2>&1 | tail -1)" = "/home/codex$n/.local/bin/apiplan" ] \
+    || { echo "AP_USER12 FAIL apiplan not resolvable codex$n"; exit 1; }
+  echo "AP_USER12 PASS codex$n (migrate.sh user 12; auth unchanged; no Kimi)"
+done
+if pr 2 'cat /home/codex1/.apiplan/.mc-install.log >/dev/null 2>&1'; then echo 'AP_CROSS_LOG FAIL'; exit 1; fi
+echo 'AP_CROSS_LOG PASS codex2 cannot read codex1 install log'
+[ "$(source_fingerprint)" = "$SOURCE_BEFORE" ] || { echo 'AP_SOURCE_UNCHANGED FAIL after user 12'; exit 1; }
 echo 'AP_COMPLETE PASS: exact candidate, two synthetic accounts, no real inference, no final APK'

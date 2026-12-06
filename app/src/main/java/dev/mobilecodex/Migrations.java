@@ -19,7 +19,7 @@ import java.util.List;
  */
 final class Migrations {
     /** Must equal LATEST in assets/migrate.sh. */
-    static final int ROOTFS_SCHEMA = 11;
+    static final int ROOTFS_SCHEMA = 12;
 
     static final String[] DESCRIPTIONS = {
             "",
@@ -34,9 +34,10 @@ final class Migrations {
             "Full package permissions",
             "open in the app (xdg-open)",
             "open phone apps (mc-app)",
+            "APIPlan",
     };
     /** Steps that also run as each account's own user (after the root part). */
-    private static boolean perAccount(int n) { return n == 5 || n == 7 || n == 8; }
+    private static boolean perAccount(int n) { return n == 5 || n == 7 || n == 8 || n == 12; }
 
     static volatile String status = "";   // "Updating Linux… (step k/N: description)" or a failure line
     static volatile boolean running;
@@ -118,6 +119,24 @@ final class Migrations {
                 // account, including ones added after step 11 ran
                 capture(Linux.sh(c, "sh /usr/local/lib/mobilecodex/migrate.sh apps" + ids));
                 PhoneApps.publish(c);
+                // APIPlan is best effort in step 12 (bun needs a download): keep trying until the read-only source is
+                // unpacked, and give every account (including ones added later) its own commands
+                // (`migrate.sh apiplan` is a one-line no-op when /opt/apiplan already holds this APK's exact source)
+                File root = Linux.rootfs(c);
+                if (!new File(root, "opt/apiplan.sha").exists()) {
+                    status = "Updating Linux… (APIPlan)";
+                    Stages.changedPublic();
+                }
+                capture(Linux.sh(c, "sh /usr/local/lib/mobilecodex/migrate.sh apiplan"));
+                String apiplanSha = readTrim(new File(root, "opt/apiplan.sha"));
+                if (!apiplanSha.isEmpty()) {
+                    for (Profile p : ps) {
+                        if (apiplanSha.equals(readTrim(new File(p.hostHome(c), ".apiplan/.mc-source-sha")))) continue;
+                        status = "Updating Linux… (APIPlan for " + p.user() + ")";
+                        Stages.changedPublic();
+                        capture(Linux.shAs(c, p, "sh /usr/local/lib/mobilecodex/migrate.sh user 12"));
+                    }
+                }
                 status = "";
                 return null;
             } finally {
@@ -163,8 +182,32 @@ final class Migrations {
             f2.setReadable(true, false);
             f2.setExecutable(true, false);
         }
+        installApiplanSource(c, dir);
         dir.setReadable(true, false);
         dir.setExecutable(true, false);
+    }
+
+    /**
+     * assets/apiplan-source.tar (the reviewed APIPlan export, ~9 MB) -> /usr/local/lib/mobilecodex, once per app
+     * version. migrate.sh checks its sha256 before unpacking anything, so a bad copy is refused, never used.
+     */
+    private static void installApiplanSource(Context c, File dir) {
+        long v = appVersion(c);
+        File f = new File(dir, "apiplan-source.tar");
+        android.content.SharedPreferences sp = c.getSharedPreferences("mc", Context.MODE_PRIVATE);
+        if (f.exists() && sp.getLong("apiplanTarVersion", -1) == v) return;
+        File tmp = new File(dir, "apiplan-source.tar.new");
+        try (InputStream in = c.getAssets().open("apiplan-source.tar"); OutputStream out = new FileOutputStream(tmp)) {
+            byte[] b = new byte[65536];
+            int n;
+            while ((n = in.read(b)) > 0) out.write(b, 0, n);
+        } catch (Exception e) {
+            tmp.delete();
+            return;
+        }
+        if (!tmp.renameTo(f)) { tmp.delete(); return; }
+        f.setReadable(true, false);
+        sp.edit().putLong("apiplanTarVersion", v).apply();
     }
 
     // ------------------------------------------------------------ escape hatch: full rootfs replacement
@@ -211,6 +254,16 @@ final class Migrations {
             sb.append(e.getMessage());
         }
         return Linux.stripAnsi(sb.toString());
+    }
+
+    private static String readTrim(File f) {
+        try (InputStream in = new java.io.FileInputStream(f)) {
+            byte[] b = new byte[128];
+            int n = in.read(b);
+            return n > 0 ? new String(b, 0, n, StandardCharsets.UTF_8).trim() : "";
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     private static String lastLine(String s) {

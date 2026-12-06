@@ -70,6 +70,8 @@ jobs:
           path: mobile-codex.apk
 
       - name: Publish rolling release
+        # mobile-codex-api-plan is artifact-only (MIND 97184f61): no release, no prerelease, no tag until a real-phone check
+        if: github.ref_name != 'mobile-codex-api-plan'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

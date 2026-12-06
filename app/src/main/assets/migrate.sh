@@ -10,7 +10,9 @@
 #   migrate.sh repair <N>          ownership repair of /home/codex<N>, as root     -> MC_ROOT_OK
 #   migrate.sh host                install/verify codex-code-mode-host next to codex -> MC_HOST_OK
 #   migrate.sh open [N...]         install the xdg-open shim (+ per-account outbox)   -> MC_OPEN_OK
-LATEST=11
+#   migrate.sh apiplan             unpack the APK's pinned APIPlan source to /opt/apiplan, read-only -> MC_APIPLAN_OK
+#   migrate.sh user 12             (as an account) install that account's own APIPlan commands
+LATEST=12
 cmd="$1"; [ $# -gt 0 ] && shift
 
 ensure_user() {
@@ -140,6 +142,39 @@ install_bun() {
   [ $ok = 1 ] && $BUN --version >/dev/null 2>&1
 }
 
+# APIPlan (Tami ACE693D9): the exact reviewed source export (tree 4ba734f3), shipped inside the APK and copied next to
+# this script by the app. Root unpacks it read-only into /opt/apiplan (files 444, dirs 555, owner root, in proot's
+# ownership records too) and refuses any other bytes. Each account then installs its OWN commands (~/.local/bin) and
+# state (~/.apiplan) from it, as its own user (`migrate.sh user 12`). No login is read or changed; Ollama/Kimi unset.
+APIPLAN=/opt/apiplan
+APIPLAN_TAR=/usr/local/lib/mobilecodex/apiplan-source.tar
+APIPLAN_SHA=20988ca69403d0135e532ce25781e1a62b86720c1a25b57dadec1fd9beef78c4
+unlock_rm() { [ -e "$1" ] || return 0; chmod -R u+w "$1" 2>/dev/null; rm -rf "$1"; rm -f "${1%/*}/.proot-meta-file.${1##*/}"; }
+install_apiplan() {
+  if [ "$(cat $APIPLAN.sha 2>/dev/null)" = "$APIPLAN_SHA" ] && [ -f $APIPLAN/install.sh ]; then echo "apiplan present"; return 0; fi
+  install_bun >/dev/null || { echo "apiplan: bun not installed"; return 1; }
+  [ -s $APIPLAN_TAR ] || { echo "apiplan: source missing from the app"; return 1; }
+  [ "$(sha256sum $APIPLAN_TAR | awk '{print $1}')" = "$APIPLAN_SHA" ] || { echo "apiplan: source checksum mismatch, refused"; return 1; }
+  # only plain files and directories, relative paths, no "..", no Git metadata
+  tar tvf $APIPLAN_TAR | awk '{t=substr($1,1,1); if (t!="-" && t!="d") bad=1} END{exit bad}' \
+    || { echo "apiplan: archive has special members, refused"; return 1; }
+  if tar tf $APIPLAN_TAR | grep -qE '^/|(^|/)\.\.(/|$)|(^|/)\.git(/|$)'; then echo "apiplan: archive paths refused"; return 1; fi
+  N=$APIPLAN.new; O=$APIPLAN.old
+  unlock_rm $N; mkdir -p $N; mkdir -p /opt; meta_rec /opt 755 0
+  tar xf $APIPLAN_TAR -C $N || { unlock_rm $N; echo "apiplan: unpack failed"; return 1; }
+  # ownership records first (they live inside the directories that become read-only), then the modes
+  find $N -mindepth 1 ! -name '.proot-meta-file.*' | while IFS= read -r f; do
+    if [ -d "$f" ]; then meta_rec "$f" 555 0; else meta_rec "$f" 444 0; fi; done
+  find $N -type f ! -name '.proot-meta-file.*' -exec chmod 444 {} +
+  find $N -mindepth 1 -type d -exec chmod 555 {} +
+  unlock_rm $O; [ -d $APIPLAN ] && mv $APIPLAN $O
+  mv $N $APIPLAN || { echo "apiplan: activate failed"; return 1; }
+  rm -f /opt/.proot-meta-file.apiplan.new; meta_rec $APIPLAN 555 0; chmod 555 $APIPLAN
+  unlock_rm $O
+  rm -f $APIPLAN.sha; echo "$APIPLAN_SHA" > $APIPLAN.sha; meta_rec $APIPLAN.sha 444 0; chmod 444 $APIPLAN.sha
+  echo "apiplan unpacked (${APIPLAN_SHA%"${APIPLAN_SHA#????????}"})"
+}
+
 # Open in the app: the guest has no browser. /usr/local/bin/mc-open (shipped next to this script, also written by the
 # app on every launch) is xdg-open, sensible-browser, x-www-browser, www-browser and $BROWSER: it drops a request into
 # $HOME/.mc-open/<ns>.req, which the app opens in its in-app browser (only files inside that account's own home).
@@ -259,6 +294,9 @@ root)
      install_open "$@" && echo MC_STEP_OK || echo "open shim not installed" ;;
   11) # open phone apps: mc-app + the AGENTS.md block that tells Codex it can (also refreshed by `migrate.sh apps`)
      install_open "$@" >/dev/null 2>&1; install_apps "$@" && echo MC_STEP_OK || echo "mc-app not installed" ;;
+  12) # APIPlan source (best effort: offline phones retry on every launch through `migrate.sh apiplan`, Migrations.java)
+     install_apiplan || echo "APIPlan not installed yet (will retry)"
+     echo MC_STEP_OK ;;
   5|7) # account steps run as each user; make sure the users exist and own their homes first
      for N in "$@"; do ensure_user "$N" >/dev/null 2>&1; repair "$N" >/dev/null 2>&1; done
      echo MC_STEP_OK ;;
@@ -284,9 +322,26 @@ user)
      C="$H/config.toml"
      if grep -qs '^code_mode_host *= *false' "$C"; then sed -i '/^code_mode_host *= *false/d' "$C"; fi
      echo MC_STEP_OK ;;
+  12) # this account's own APIPlan commands + state, from the read-only /opt/apiplan (best effort, retried by the app)
+     want=$(cat /opt/apiplan.sha 2>/dev/null)
+     if [ -z "$want" ] || [ ! -f /opt/apiplan/install.sh ]; then echo "apiplan not unpacked yet (will retry)"
+     else
+       mkdir -p "$HOME/.apiplan"; L="$HOME/.apiplan/.mc-install.log"
+       if ( unset APIPLAN_OLLAMA APIPLAN_KIMI_HOME KIMI_CODE_HOME APIPLAN_KIMI_AUTH APIPLAN_KIMI_POOL_DIR \
+              APIPLAN_ASSUME_YES APIPLAN_REPO APIPLAN_SRC
+            export APIPLAN_HOME="$HOME/.apiplan" APIPLAN_BIN="$HOME/.local/bin" APIPLAN_CODEX_AUTH="$H/auth.json" \
+              APIPLAN_NO_BUN=1 BUN_RUNTIME_TRANSPILER_CACHE_PATH=0 SHELL=/bin/sh NO_COLOR=1 PATH="$PATH:$HOME/.local/bin"
+            cd /tmp && sh /opt/apiplan/install.sh </dev/null ) > "$L" 2>&1 && [ -f "$HOME/.local/bin/apiplan" ]; then
+         echo "$want" > "$HOME/.apiplan/.mc-source-sha"; echo "apiplan installed for $(id -un)"
+       else
+         echo "apiplan install failed for $(id -un): $(tail -1 "$L")"
+       fi
+     fi
+     echo MC_STEP_OK ;;
   *) echo MC_STEP_OK ;;
   esac ;;
 apps) install_apps "$@" && echo MC_APPS_OK ;;
 bun) install_bun && echo MC_BUN_OK ;;
+apiplan) install_apiplan && echo MC_APIPLAN_OK ;;
 *) echo "usage: migrate.sh latest|root|user|create|adopt-root|repair" ;;
 esac
