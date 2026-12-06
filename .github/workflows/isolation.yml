@@ -1,0 +1,40 @@
+name: isolation
+
+# Slow proot runtime repro (strict per-account isolation, USERLAND proot, codex as codexN, live-stream probe).
+# Runs only when isolation-relevant code changes, nightly, or on demand. Never blocks the APK (build.yml).
+on:
+  push:
+    branches: [main, accounts]
+    paths:
+      - "app/src/main/java/**/Linux.java"
+      - "app/src/main/java/**/Profile.java"
+      - "app/src/main/java/**/Migrations.java"
+      - "app/src/main/java/**/CodexService.java"
+      - "app/src/main/assets/**"
+      - "scripts/repro-userland.sh"
+      - "scripts/build-proot.sh"
+      - "scripts/live-probe.py"
+      - ".github/workflows/isolation.yml"
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  userland-repro:
+    # Reproduces the app's strict-isolation runtime (USERLAND proot, codex as codex1) on arm64 and
+    # asserts: codex1 writes its transcript without EPERM, and codex1 cannot read /home/codex2.
+    runs-on: ubuntu-24.04-arm
+    continue-on-error: true
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reproduce
+        run: OUT="$PWD/repro-out" bash scripts/repro-userland.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: userland-repro
+          path: repro-out
