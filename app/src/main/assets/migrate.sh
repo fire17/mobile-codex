@@ -117,6 +117,29 @@ install_host() {
   [ $ok = 1 ]
 }
 
+# Bun (APIPlan's runtime): the official linux-aarch64-musl build, pinned + sha256-checked, plus the libstdc++/libgcc
+# it links. Verified in CI (bun-smoke.yml: Alpine 3.25 aarch64 + USERLAND proot, as codexN). Idempotent; best effort.
+BUN=/usr/local/bin/bun
+BUN_V=1.3.4
+BUN_SHA=c3dac29912b144789a2a4ee2108e595e6527f0f6c1b0f6e803bb319dc742e1de
+install_bun() {
+  if [ -x $BUN ] && [ "$($BUN --version 2>/dev/null)" = "$BUN_V" ]; then echo "bun present ($BUN_V)"; return 0; fi
+  if [ ! -e /usr/lib/libstdc++.so.6 ] || [ ! -e /usr/lib/libgcc_s.so.1 ]; then
+    apk add -q libstdc++ libgcc >/dev/null 2>&1 || { apk update -q >/dev/null 2>&1 && apk add -q libstdc++ libgcc >/dev/null 2>&1; } \
+      || { echo "bun: libstdc++/libgcc install failed"; return 1; }
+  fi
+  d=$(mktemp -d /tmp/mc-bun.XXXXXX) || return 1; ok=0
+  if wget -q -O "$d/b.zip" "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_V/bun-linux-aarch64-musl.zip"; then
+    if [ "$(sha256sum "$d/b.zip" | awk '{print $1}')" != "$BUN_SHA" ]; then echo "bun checksum mismatch"
+    elif unzip -q -o "$d/b.zip" -d "$d" && [ -f "$d/bun-linux-aarch64-musl/bun" ]; then
+      chmod 755 "$d/bun-linux-aarch64-musl/bun" && mv -f "$d/bun-linux-aarch64-musl/bun" $BUN.new && mv -f $BUN.new $BUN && ok=1
+    else echo "bun archive unexpected"; fi
+  else echo "bun download failed"; fi
+  rm -f "$d/b.zip"; rmdir "$d/bun-linux-aarch64-musl" 2>/dev/null; rmdir "$d" 2>/dev/null
+  [ $ok = 1 ] && { chown 0:0 $BUN 2>/dev/null; chmod 755 $BUN; meta_rec $BUN 755 0; $BUN --version >/dev/null 2>&1 && echo "bun installed ($BUN_V)"; }
+  [ $ok = 1 ] && $BUN --version >/dev/null 2>&1
+}
+
 # Open in the app: the guest has no browser. /usr/local/bin/mc-open (shipped next to this script, also written by the
 # app on every launch) is xdg-open, sensible-browser, x-www-browser, www-browser and $BROWSER: it drops a request into
 # $HOME/.mc-open/<ns>.req, which the app opens in its in-app browser (only files inside that account's own home).
@@ -264,5 +287,6 @@ user)
   *) echo MC_STEP_OK ;;
   esac ;;
 apps) install_apps "$@" && echo MC_APPS_OK ;;
+bun) install_bun && echo MC_BUN_OK ;;
 *) echo "usage: migrate.sh latest|root|user|create|adopt-root|repair" ;;
 esac

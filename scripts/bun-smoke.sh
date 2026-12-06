@@ -9,8 +9,6 @@ PROOT_VERSION=5.1.107.104
 PROOT_SHA256=7d4886c519b743afcdb30a0b796038c7bf58ecd3447e9edb517062ba3ca15de8
 ROOTFS_URL=https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.0-aarch64.tar.gz
 ROOTFS_SHA256=d5b86450b26f7c28fd3a9384615e5b7054d1fb16addcabd8444478598dfb7672
-BUN_VERSION="${BUN_VERSION:-1.3.4}"
-BUN_URL="https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/bun-linux-aarch64-musl.zip"
 
 sudo apt-get install -y -qq libtalloc-dev unzip >/dev/null
 curl -fsSL --retry 3 -o proot.zip "https://github.com/termux/proot/archive/v$PROOT_VERSION.zip"
@@ -25,8 +23,8 @@ curl -fsSL --retry 3 -o rootfs.tgz "$ROOTFS_URL"; echo "$ROOTFS_SHA256  rootfs.t
 ROOT="$WORK/rootfs"; mkdir -p "$ROOT"; tar xzf rootfs.tgz -C "$ROOT" 2>/dev/null || true
 printf 'nameserver 1.1.1.1\n' > "$ROOT/etc/resolv.conf"; printf '127.0.0.1 localhost\n' > "$ROOT/etc/hosts"
 mkdir -p "$ROOT/tmp" "$ROOT/usr/local/bin" && chmod 1777 "$ROOT/tmp"
-curl -fsSL --retry 3 -o bun.zip "$BUN_URL" || { echo "BUN download failed: $BUN_URL"; exit 1; }
-unzip -q bun.zip && mv bun-linux-aarch64-musl/bun "$ROOT/usr/local/bin/bun" && chmod 755 "$ROOT/usr/local/bin/bun"
+# Bun is installed EXACTLY as the phone does it: the app's own migrate.sh `bun` step, as root in the guest
+mkdir -p "$ROOT/usr/local/lib/mobilecodex"; cp "$GITHUB_WORKSPACE/app/src/main/assets/migrate.sh" "$ROOT/usr/local/lib/mobilecodex/migrate.sh"
 
 pr() { local who="$1"; shift; local args=("$PROOT" --kill-on-exit --link2symlink) env=()
   if [ "$who" = root ]; then args+=(-0); env=(HOME=/root); else local id=$((10000+who)) h=/home/codex$who
@@ -36,9 +34,10 @@ pr() { local who="$1"; shift; local args=("$PROOT" --kill-on-exit --link2symlink
     PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin)
   if [ "$who" = root ]; then args+=(/bin/sh -c "$*"); else args+=(/bin/sh -c "umask 077; $*"); fi; "${args[@]}"; }
 
-# bun (musl) links libstdc++/libgcc: the app's rootfs installs them the same way (apk, as root)
-pr root 'apk update -q && apk add -q libstdc++ libgcc' 2>&1 | tail -3
-[ -e "$ROOT/usr/lib/libstdc++.so.6" ] || { echo "B0 FAIL libstdc++ not installed"; exit 1; }; echo "B0 PASS libstdc++ + libgcc installed"
+M1=$(pr root 'sh /usr/local/lib/mobilecodex/migrate.sh bun' 2>&1 | tail -3); echo "$M1"
+echo "$M1" | grep -q MC_BUN_OK && echo "B0 PASS migrate.sh bun installed bun + libstdc++/libgcc" || { echo "B0 FAIL migrate.sh bun: $M1"; exit 1; }
+M2=$(pr root 'sh /usr/local/lib/mobilecodex/migrate.sh bun' 2>&1 | tail -2)
+echo "$M2" | grep -q 'bun present' && echo "B0b PASS migrate.sh bun is idempotent (second run: present)" || echo "B0b FAIL second run: $M2"
 pr root 'U=codex1; H=/home/codex1; addgroup -g 10001 $U; adduser -D -h $H -s /bin/sh -u 10001 -G $U $U; mkdir -p $H/.codex $H/.tmp; chown -R 10001:10001 $H; chmod 700 $H; echo user-ok'
 printf '755\n0\n0\n' > "$ROOT/.proot-meta-file.home"; printf '700\n10001\n10001\n' > "$ROOT/home/.proot-meta-file.codex1"
 for d in .codex .tmp; do printf '700\n10001\n10001\n' > "$ROOT/home/codex1/.proot-meta-file.$d"; done
