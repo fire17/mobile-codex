@@ -10,9 +10,12 @@ android {
         // Deliberate: targetSdk >= 29 forbids exec of app-data files, which proot needs.
         targetSdk = 28
         // Every CI build gets a higher versionCode so it installs as an update.
+        // MC_VERSION_CODE (CI, both channels: minutes since 2026-12-01 UTC + 1000) keeps rising across the tested
+        // "latest" and the untested "dev" builds, so either installs over the other; local builds fall back to the run.
         val run = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
-        versionCode = 100 + run
-        versionName = "0.$run"
+        val vc = System.getenv("MC_VERSION_CODE")?.toIntOrNull() ?: (100 + run)
+        versionCode = vc
+        versionName = "0.$vc"
         ndk { abiFilters += "arm64-v8a" }
     }
 
