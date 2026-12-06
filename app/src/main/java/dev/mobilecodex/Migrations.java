@@ -19,7 +19,7 @@ import java.util.List;
  */
 final class Migrations {
     /** Must equal LATEST in assets/migrate.sh. */
-    static final int ROOTFS_SCHEMA = 7;
+    static final int ROOTFS_SCHEMA = 8;
 
     static final String[] DESCRIPTIONS = {
             "",
@@ -30,9 +30,10 @@ final class Migrations {
             "account config",
             "account users and ownership",
             "account folders",
+            "code mode host",
     };
     /** Steps that also run as each account's own user (after the root part). */
-    private static boolean perAccount(int n) { return n == 5 || n == 7; }
+    private static boolean perAccount(int n) { return n == 5 || n == 7 || n == 8; }
 
     static volatile String status = "";   // "Updating Linux… (step k/N: description)" or a failure line
     static volatile boolean running;
@@ -103,6 +104,12 @@ final class Migrations {
                     if (Linux.strict) capture(Linux.sh(c, "sh /usr/local/lib/mobilecodex/migrate.sh root all")); // homes of every account on disk
                     for (Profile p : ps) capture(Linux.shAs(c, p, "sh /usr/local/lib/mobilecodex/migrate.sh user 7"));
                     c.getSharedPreferences("mc", Context.MODE_PRIVATE).edit().putLong("migratedAppVersion", v).apply();
+                }
+                // the code-mode host is best effort in step 8 (offline phones): keep trying until it is there
+                if (!new File(Linux.rootfs(c), "usr/local/bin/codex-code-mode-host").exists()) {
+                    status = "Updating Linux… (code mode host)";
+                    Stages.changedPublic();
+                    capture(Linux.sh(c, "sh /usr/local/lib/mobilecodex/migrate.sh host"));
                 }
                 status = "";
                 return null;

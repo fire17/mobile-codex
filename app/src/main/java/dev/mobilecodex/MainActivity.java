@@ -60,6 +60,8 @@ public class MainActivity extends Activity implements CodexService.Listener, Sta
             "set -e; mkdir -p /usr/local/bin /home; chmod 1777 /tmp; cd /tmp; "
             + "wget -q -O c.tgz https://github.com/openai/codex/releases/latest/download/codex-aarch64-unknown-linux-musl.tar.gz; "
             + "tar xzf c.tgz; mv -f codex-aarch64-unknown-linux-musl /usr/local/bin/codex; chmod 755 /usr/local/bin/codex; rm -f c.tgz; "
+            // code mode host next to codex (best effort here; migration 8 / `migrate.sh host` retry it)
+            + "if [ -f /usr/local/lib/mobilecodex/migrate.sh ]; then sh /usr/local/lib/mobilecodex/migrate.sh host >/dev/null 2>&1 || true; fi; "
             + "/usr/local/bin/codex --version";
 
 

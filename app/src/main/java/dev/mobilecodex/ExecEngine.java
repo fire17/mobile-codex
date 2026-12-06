@@ -291,9 +291,9 @@ final class ExecEngine {
         if ("userMessage".equals(it.type) || "agentMessage".equals(it.type)) it.done = true;
     }
 
-    /** Warnings that are expected from our config (code_mode_host = false) and only confuse the chat. */
+    /** Warnings that only confuse the chat (none right now: "Code Mode is unavailable" is a real problem to show). */
     static boolean expectedNoise(String m) {
-        return m != null && m.contains("Code Mode is unavailable");
+        return false;
     }
 
     /** Past sessions from the rollout files Codex writes under $CODEX_HOME/sessions. */

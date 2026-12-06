@@ -137,7 +137,7 @@ final class Stages {
      *  - sandbox_mode = "danger-full-access"
      *  - [projects."<home>/work"] trust_level = "trusted"  (tui/src/config_update.rs: projects."<key>".trust_level),
      *    so the TUI's "Trust this folder?" screen (tui/src/onboarding/trust_directory.rs) never swallows input
-     *  - [features] code_mode_host = false  (core/src/tools/code_mode/mod.rs:128: the host binary isn't installed)
+     * Code mode stays ON (the host binary is installed next to codex, migration 8): never seed code_mode_host = false.
      */
     static void seedConfig(Context c, Profile p) {
         Context app = c.getApplicationContext();
@@ -146,8 +146,7 @@ final class Stages {
             String script = "H=\"${CODEX_HOME:-$HOME/.codex}\"; W=\"$HOME/work\"; mkdir -p \"$H\" \"$W\"; C=\"$H/config.toml\"; touch \"$C\"; "
                     + "grep -qs '^sandbox_mode' \"$C\" || { { echo 'sandbox_mode = \"danger-full-access\"'; cat \"$C\"; } > \"$C.new\" && mv \"$C.new\" \"$C\"; }; "
                     + "grep -qsF \"[projects.\\\"$W\\\"]\" \"$C\" || printf '\\n[projects.\"%s\"]\\ntrust_level = \"trusted\"\\n' \"$W\" >> \"$C\"; "
-                    + "grep -qs 'code_mode_host' \"$C\" || { if grep -qs '^\\[features\\]' \"$C\"; then sed -i '/^\\[features\\]/a code_mode_host = false' \"$C\"; "
-                    + "else printf '\\n[features]\\ncode_mode_host = false\\n' >> \"$C\"; fi; }; echo MC_CFG_OK";
+                    + "sed -i '/^code_mode_host *= *false/d' \"$C\" 2>/dev/null; echo MC_CFG_OK";
             try {
                 Process pr = Linux.shAs(app, p, script).start();
                 pr.getOutputStream().close();

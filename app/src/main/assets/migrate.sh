@@ -8,7 +8,8 @@
 #   migrate.sh create <N>          create user codex<N> (idempotent)             -> MC_OK uid:gid
 #   migrate.sh adopt-root          move the pre-accounts /root login into codex1  -> MC_OK uid:gid
 #   migrate.sh repair <N>          ownership repair of /home/codex<N>, as root     -> MC_ROOT_OK
-LATEST=7
+#   migrate.sh host                install/verify codex-code-mode-host next to codex -> MC_HOST_OK
+LATEST=8
 cmd="$1"; [ $# -gt 0 ] && shift
 
 ensure_user() {
@@ -73,6 +74,38 @@ repair() {
   echo MC_ROOT_OK
 }
 
+# Code mode: newer models run every tool call through `codex-code-mode-host`, which codex looks up next to its own
+# binary (install-context/src/lib.rs code_mode_host_program: <dir of current_exe>/codex-code-mode-host). Pinned to the
+# release of the installed codex when it is the known one, sha256-checked against the release digest.
+HOST=/usr/local/bin/codex-code-mode-host
+HOST_V=0.174.0
+HOST_SHA=3aa036ef5704bd69b6a879a2cd660269fb34419423773fbbe0fe491109b25198
+install_host() {
+  if [ -x $HOST ] && [ -s $HOST ] && $HOST --help >/dev/null 2>&1; then chmod 755 $HOST; echo "host present"; return 0; fi
+  cur=$(/usr/local/bin/codex --version 2>/dev/null | awk '{print $NF}')
+  d=$(mktemp -d /tmp/mc-host.XXXXXX) || return 1
+  if [ "$cur" = "$HOST_V" ]; then
+    url=https://github.com/openai/codex/releases/download/rust-v$HOST_V/codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz
+  else
+    url=https://github.com/openai/codex/releases/download/rust-v$cur/codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz
+  fi
+  ok=0
+  if wget -q -O "$d/h.tgz" "$url"; then
+    if [ "$cur" = "$HOST_V" ] && [ "$(sha256sum "$d/h.tgz" | awk '{print $1}')" != "$HOST_SHA" ]; then
+      echo "code-mode host checksum mismatch"
+    elif tar xzf "$d/h.tgz" -C "$d" && [ -f "$d/codex-code-mode-host-aarch64-unknown-linux-musl" ]; then
+      chmod 755 "$d/codex-code-mode-host-aarch64-unknown-linux-musl" && mv -f "$d/codex-code-mode-host-aarch64-unknown-linux-musl" $HOST && ok=1
+    else
+      echo "code-mode host archive unexpected"
+    fi
+  else
+    echo "code-mode host download failed"
+  fi
+  rm -f "$d/h.tgz" "$d/codex-code-mode-host-aarch64-unknown-linux-musl"; rmdir "$d" 2>/dev/null
+  [ $ok = 1 ] && chmod 755 $HOST && echo "host installed ($cur)"
+  [ $ok = 1 ]
+}
+
 top_key() { # top_key <file> <key> <value>: add a top-level TOML key if missing (before any table)
   grep -qs "^$2[ =]" "$1" || { { echo "$2 = $3"; cat "$1"; } > "$1.new" && mv "$1.new" "$1"; }
 }
@@ -95,6 +128,7 @@ adopt-root)
   fi
   finish_user ;;
 repair) repair "$1" ;;
+host) install_host && echo MC_HOST_OK ;;
 root)
   n=$1; shift
   case "$n" in
@@ -136,6 +170,11 @@ root)
      fi
      echo "codex $(/usr/local/bin/codex --version 2>/dev/null)"
      echo MC_STEP_OK ;;
+  8) # code-mode host (every tool call of code-mode models fails closed without it); best effort, retried by
+     # every later launch through `migrate.sh host` (Migrations.java) while it is missing
+     install_host || echo "code-mode host not installed yet (will retry)"
+     for N in "$@"; do ensure_user "$N" >/dev/null 2>&1; repair "$N" >/dev/null 2>&1; done
+     echo MC_STEP_OK ;;
   5|7) # account steps run as each user; make sure the users exist and own their homes first
      for N in "$@"; do ensure_user "$N" >/dev/null 2>&1; repair "$N" >/dev/null 2>&1; done
      echo MC_STEP_OK ;;
@@ -156,10 +195,10 @@ user)
      top_key "$C" sandbox_mode '"danger-full-access"'
      top_key "$C" approval_policy '"never"'
      grep -qsF "[projects.\"$W\"]" "$C" || printf '\n[projects."%s"]\ntrust_level = "trusted"\n' "$W" >> "$C"
-     if ! grep -qs 'code_mode_host' "$C"; then
-       if grep -qs '^\[features\]' "$C"; then sed -i '/^\[features\]/a code_mode_host = false' "$C"
-       else printf '\n[features]\ncode_mode_host = false\n' >> "$C"; fi
-     fi
+     echo MC_STEP_OK ;;
+  8) # code mode back on: drop the `code_mode_host = false` that schema 5 used to write (the host is installed now)
+     C="$H/config.toml"
+     if grep -qs '^code_mode_host *= *false' "$C"; then sed -i '/^code_mode_host *= *false/d' "$C"; fi
      echo MC_STEP_OK ;;
   *) echo MC_STEP_OK ;;
   esac ;;

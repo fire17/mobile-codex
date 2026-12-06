@@ -189,7 +189,7 @@ LATEST=$(sh "$MIG" latest); SCHEMA=0; MIGFAIL=""
 for n in $(seq 1 "$LATEST"); do
   o=$(pr root "sh /usr/local/lib/mobilecodex/migrate.sh root $n 1" 2>&1)
   echo "$o" | grep -q MC_STEP_OK || { MIGFAIL="root step $n: $(echo "$o" | tail -1)"; break; }
-  if [ "$n" = 5 ] || [ "$n" = 7 ]; then
+  if [ "$n" = 5 ] || [ "$n" = 7 ] || [ "$n" = 8 ]; then
     u=$(pr 1 "sh /usr/local/lib/mobilecodex/migrate.sh user $n" 2>&1)
     echo "$u" | grep -q MC_STEP_OK || { MIGFAIL="user step $n: $(echo "$u" | tail -1)"; break; }
   fi
@@ -344,6 +344,29 @@ echo "--- app-server log tail:"; tail -15 "$OUT/app-server-live.txt" | cut -c1-2
 echo "LIVE: L1=$L1 L2=$L2 L3=$L3 L4=$L4 L5=$L5"
 echo "::endgroup::"
 
+echo "::group::(i) CODE MODE: codex-code-mode-host installed by migrate.sh, one code-mode turn as codex6 (mock model calls exec -> tools.exec_command pwd)"
+MIG="$GITHUB_WORKSPACE/app/src/main/assets/migrate.sh"
+mkdir -p "$ROOT/usr/local/lib/mobilecodex"; cp "$MIG" "$ROOT/usr/local/lib/mobilecodex/migrate.sh"; chmod 755 "$ROOT/usr/local/lib/mobilecodex" "$ROOT/usr/local/lib/mobilecodex/migrate.sh"
+pr root 'sh /usr/local/lib/mobilecodex/migrate.sh host' </dev/null 2>&1 | tail -3
+create_user 6 | tail -1; stamp 6
+# an account that still has the old flag: migration 8 (user part) must remove it
+printf 'sandbox_mode = "danger-full-access"\napproval_policy = "never"\nmodel = "mock-model"\nmodel_provider = "mock"\n\n[model_providers.mock]\nname = "mock"\nbase_url = "http://127.0.0.1:18766/v1"\nenv_key = "OPENAI_API_KEY"\nwire_api = "responses"\nrequest_max_retries = 0\nstream_max_retries = 0\n\n[features]\ncode_mode_host = false\ncode_mode_only = true\n' > "$ROOT/home/codex6/.codex/config.toml"
+stamp 6
+pr 6 'chmod 600 $HOME/.codex/config.toml; sh /usr/local/lib/mobilecodex/migrate.sh user 8; grep -c "code_mode_host" $HOME/.codex/config.toml || true' </dev/null 2>&1 | tail -2
+HOSTRUN=$(pr 6 'ls -l /usr/local/bin/codex-code-mode-host 2>&1; timeout 10 /usr/local/bin/codex-code-mode-host --help 2>&1 | head -3' </dev/null 2>&1)
+echo "$HOSTRUN"
+C0=fail; grep -q -- "--listen" <<<"$HOSTRUN" && C0=pass
+echo "C0 (codex-code-mode-host installed next to codex, runs as codex6): $C0"
+CFLAG=$(pr 6 'grep -c "^code_mode_host *= *false" $HOME/.codex/config.toml || true' </dev/null 2>/dev/null | tail -1)
+C3=fail; [ "${CFLAG:-1}" = 0 ] && C3=pass
+echo "C3 (migration 8 removed code_mode_host = false from the account's config.toml): $C3"
+CPROBE=$(timeout 90 python3 "$GITHUB_WORKSPACE/scripts/codemode-probe.py" "$WORK/asuser.sh" 6 18766 2>&1)
+echo "$CPROBE" | cut -c1-300
+C1=fail; grep -q '^C1 .*: pass' <<<"$CPROBE" && C1=pass
+C2=fail; grep -q '^C2 .*: pass' <<<"$CPROBE" && C2=pass
+echo "CODE MODE: C0=$C0 C1=$C1 C2=$C2 C3=$C3"
+echo "::endgroup::"
+
 echo "::group::assertions"
 ROLLOUTS=$(find "$ROOT/home/codex3/.codex/sessions" -name 'rollout-*.jsonl' 2>/dev/null | wc -l)
 SAVE_ERR=$(grep -ciE "Failed to save the conversation transcript|Operation not permitted|os error 1\b" "$OUT/codex-exec-fresh.txt" || true)
@@ -361,8 +384,9 @@ echo "codex1 reading /home/codex2: $X"
 A2=fail; echo "$X" | grep -q "secret" || { echo "$X" | grep -qiE "denied|not permitted" && A2=pass; }
 echo "A1 (fresh codex3 writes its transcript, no EPERM): $A1"
 echo "A2 (codex1 cannot read /home/codex2): $A2"
-echo "AR=$AR A0=$A0 A1=$A1 A2=$A2 U1=$U1 U2=$U2 U3=$U3 U4=$U4 T1=$T1 T2=$T2 T3=$T3 | live probe (informational): L1=$L1 L2=$L2 L3=$L3 L4=$L4 L5=$L5" > "$OUT/assertions.txt"
+echo "AR=$AR A0=$A0 A1=$A1 A2=$A2 U1=$U1 U2=$U2 U3=$U3 U4=$U4 T1=$T1 T2=$T2 T3=$T3 | code mode: C0=$C0 C1=$C1 C2=$C2 C3=$C3 | live probe (informational): L1=$L1 L2=$L2 L3=$L3 L4=$L4 L5=$L5" > "$OUT/assertions.txt"
 cat "$OUT/assertions.txt"
 echo "::endgroup::"
 [ "$A0" = pass ] && [ "$A1" = pass ] && [ "$A2" = pass ] && [ "$U1" = pass ] && [ "$U2" = pass ] && [ "$U3" = pass ] && [ "$U4" = pass ] \
-  && [ "$AR" = pass ] && [ "$T1" = pass ] && [ "$T2" = pass ] && [ "$T3" = pass ]
+  && [ "$AR" = pass ] && [ "$T1" = pass ] && [ "$T2" = pass ] && [ "$T3" = pass ] \
+  && [ "$C0" = pass ] && [ "$C1" = pass ] && [ "$C2" = pass ] && [ "$C3" = pass ]
