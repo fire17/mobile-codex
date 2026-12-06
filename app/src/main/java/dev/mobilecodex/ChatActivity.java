@@ -113,7 +113,7 @@ public class ChatActivity extends Activity implements CodexService.Listener {
         buildUi();
         CodexService.listeners.add(this);
         CodexService.Conv c = conv();
-        if (c != null) c.expanded = getSharedPreferences("mc", MODE_PRIVATE).getBoolean("exp:" + threadId, false);
+        if (c != null) c.expanded = getSharedPreferences("mc", MODE_PRIVATE).getBoolean("act:" + threadId, true);
         renderAll();
     }
 
@@ -124,7 +124,7 @@ public class ChatActivity extends Activity implements CodexService.Listener {
         if (t != null && !t.equals(threadId)) {
             threadId = t;
             CodexService.Conv c = conv();
-            if (c != null) c.expanded = getSharedPreferences("mc", MODE_PRIVATE).getBoolean("exp:" + threadId, false);
+            if (c != null) c.expanded = getSharedPreferences("mc", MODE_PRIVATE).getBoolean("act:" + threadId, true);
             renderAll();
         }
     }
@@ -132,8 +132,24 @@ public class ChatActivity extends Activity implements CodexService.Listener {
     @Override
     protected void onDestroy() {
         CodexService.listeners.remove(this);
+        ui.removeCallbacks(ticker);
         super.onDestroy();
     }
+
+    /** While a turn runs, card timers and spinners tick once a second. */
+    private final Runnable ticker = new Runnable() {
+        @Override public void run() {
+            CodexService.Conv c = conv();
+            if (c == null || !("running".equals(c.state) || "approval".equals(c.state))) { tickerOn = false; return; }
+            for (CodexService.Item it : c.items) {
+                if (it.done || Cards.isBubble(it.type)) continue;
+                View v = rendered.get(it.id);
+                if (v instanceof CardView) ((CardView) v).bind(it);
+            }
+            ui.postDelayed(this, 1000);
+        }
+    };
+    private boolean tickerOn;
 
     @Override
     public void onChanged(String tid) {
@@ -285,13 +301,17 @@ public class ChatActivity extends Activity implements CodexService.Listener {
             messages.addView(v);
         }
         renderedCount = c.items.size();
-        // update live items (streaming text, command output)
-        for (CodexService.Item it : c.items) {
+        // update live items (streaming text, command output): running ones + the recent tail; finished history is static
+        int n = c.items.size();
+        for (int i = 0; i < n; i++) {
+            CodexService.Item it = c.items.get(i);
+            if (it.done && i < n - 40) continue;
             View v = rendered.get(it.id);
             if (v != null) bind(v, it, c.expanded);
         }
         renderApprovals(c);
         statusLine.setText(statusText(c));
+        if (running && !tickerOn) { tickerOn = true; ui.postDelayed(ticker, 1000); }
         if (atBottom) scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
     }
 
@@ -310,12 +330,14 @@ public class ChatActivity extends Activity implements CodexService.Listener {
                     if ("agentMessage".equals(it.type)) { act = "writing…"; break; }
                     if ("reasoning".equals(it.type)) { act = "thinking…"; break; }
                 }
+                if (c.activity != null && act.equals("thinking…")) act = c.activity;
                 base = "● " + act;
                 break;
             }
             case "approval": base = "⏸ waiting for your approval"; break;
             case "starting": base = "◌ Starting Codex…"; break;
-            case "error": base = "✗ " + (c.lastError == null ? "error" : c.lastError); break;
+            case "idle": base = c.live ? "◉ live" : ""; break;
+            case "error": base = "✗ " + (c.lastError == null ? "error" : Cards.humanError(c.lastError)[0]); break;
             default: base = "";
         }
         if (c.tokensTotal > 0) {
@@ -329,83 +351,53 @@ public class ChatActivity extends Activity implements CodexService.Listener {
     private boolean isChat(String type) { return "userMessage".equals(type) || "agentMessage".equals(type); }
 
     private View makeView(CodexService.Item it, boolean expanded) {
+        if (!Cards.isBubble(it.type)) {   // activity card: tap to expand (CardView)
+            CardView cv = new CardView(this);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(4);
+            cv.setLayoutParams(lp);
+            bind(cv, it, expanded);
+            return cv;
+        }
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(6);
         box.setLayoutParams(lp);
-        if (isChat(it.type) || "error".equals(it.type) || "info".equals(it.type)) {
-            boolean mine = "userMessage".equals(it.type);
-            TextView t = Ui.text(this, "", 15, Ui.FG);
-            t.setTextIsSelectable(true);
-            if ("error".equals(it.type)) { t.setTextColor(Ui.RED); t.setTextSize(13); }
-            if ("info".equals(it.type)) { t.setTextColor(Ui.DIM); t.setTextSize(13); }
-            if (isChat(it.type)) {
-                t.setBackground(Ui.round(mine ? Ui.ME : Ui.CARD, dp(18)));
-                t.setPadding(dp(14), dp(10), dp(14), dp(10));
-            } else {
-                t.setPadding(dp(6), dp(2), dp(6), dp(2));
-            }
-            LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            tl.gravity = mine ? Gravity.END : Gravity.START;
-            if (mine) tl.leftMargin = dp(48); else if (isChat(it.type)) tl.rightMargin = dp(32);
-            box.addView(t, tl);
-            box.setTag("chat");
+        boolean mine = "userMessage".equals(it.type);
+        TextView t = Ui.text(this, "", 15, Ui.FG);
+        t.setTextIsSelectable(true);
+        if ("info".equals(it.type)) { t.setTextColor(Ui.DIM); t.setTextSize(13); }
+        if (isChat(it.type)) {
+            t.setBackground(Ui.round(mine ? Ui.ME : Ui.CARD, dp(18)));
+            t.setPadding(dp(14), dp(10), dp(14), dp(10));
         } else {
-            // harness card: header + collapsible body
-            box.setBackground(Ui.round(Color.rgb(22, 22, 24), dp(10)));
-            box.setPadding(dp(10), dp(6), dp(10), dp(6));
-            TextView head = Ui.text(this, "", 12, Ui.DIM);
-            head.setTypeface(Typeface.MONOSPACE);
-            box.addView(head);
-            TextView body = Ui.text(this, "", 11, Color.rgb(200, 200, 205));
-            body.setTypeface(Typeface.MONOSPACE);
-            body.setTextIsSelectable(true);
-            body.setVisibility(View.GONE);
-            body.setPadding(0, dp(4), 0, 0);
-            box.addView(body);
-            box.setOnClickListener(v -> body.setVisibility(body.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
-            box.setTag("card");
+            t.setPadding(dp(6), dp(2), dp(6), dp(2));
         }
+        LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tl.gravity = mine ? Gravity.END : Gravity.START;
+        if (mine) tl.leftMargin = dp(48); else if (isChat(it.type)) tl.rightMargin = dp(32);
+        box.addView(t, tl);
+        box.setTag("chat");
         bind(box, it, expanded);
         return box;
     }
 
     private void bind(View v, CodexService.Item it, boolean expanded) {
-        LinearLayout box = (LinearLayout) v;
-        if ("chat".equals(box.getTag())) {
-            TextView t = (TextView) box.getChildAt(0);
-            String s = it.text.toString();
-            if ("agentMessage".equals(it.type) && s.isEmpty()) s = "…";
-            if (!s.contentEquals(t.getText())) t.setText(s);
-            box.setVisibility(View.VISIBLE);
+        if (v instanceof CardView) {
+            // errors and interrupts are always visible; other activity follows the ⊕/⊖ toggle (default: shown)
+            boolean show = expanded || "error".equals(it.type) || "interrupt".equals(it.type);
+            v.setVisibility(show ? View.VISIBLE : View.GONE);
+            if (show) ((CardView) v).bind(it);
             return;
         }
-        box.setVisibility(expanded ? View.VISIBLE : View.GONE);
-        if (!expanded) return;
-        TextView head = (TextView) box.getChildAt(0);
-        TextView body = (TextView) box.getChildAt(1);
-        String h;
-        switch (it.type) {
-            case "reasoning": h = "💭 reasoning" + (it.done ? "" : "…"); break;
-            case "commandExecution":
-                h = "$ " + it.title + (it.exitCode != null ? "   [exit " + it.exitCode + "]" : it.done ? "" : "   …");
-                break;
-            case "fileChange": h = "✎ " + (it.title.isEmpty() ? "file changes" : it.title) + (it.status.isEmpty() ? "" : "  (" + it.status + ")"); break;
-            case "mcpToolCall": case "dynamicToolCall": h = "⚙ " + it.title + (it.status.isEmpty() ? "" : "  (" + it.status + ")"); break;
-            case "webSearch": h = "🔎 " + it.title; break;
-            case "plan": h = "☰ plan"; break;
-            case "enteredReviewMode": h = "▶ review started"; break;
-            case "exitedReviewMode": h = "■ review finished"; break;
-            case "contextCompaction": h = "⇣ context compacted"; break;
-            default: h = "· " + it.type;
-        }
-        if (!h.contentEquals(head.getText())) head.setText(h);
-        String b = it.text.toString();
-        if (b.length() > 6000) b = "…" + b.substring(b.length() - 6000);
-        if (!b.contentEquals(body.getText())) body.setText(b);
-        // review results and plans are worth seeing without a tap
-        if (("exitedReviewMode".equals(it.type) || "plan".equals(it.type)) && body.getVisibility() == View.GONE && b.length() > 0) body.setVisibility(View.VISIBLE);
+        LinearLayout box = (LinearLayout) v;
+        TextView t = (TextView) box.getChildAt(0);
+        String s = it.text.toString();
+        if ("agentMessage".equals(it.type) && s.isEmpty()) s = "…";
+        if ("agentMessage".equals(it.type) && !it.done && !s.equals("…")) s = s + " ▍";   // growing, token by token
+        if (!s.contentEquals(t.getText())) t.setText(s);
+        box.setVisibility(View.VISIBLE);
     }
 
     private LinearLayout approvalBox;
@@ -449,7 +441,7 @@ public class ChatActivity extends Activity implements CodexService.Listener {
         CodexService.Conv c = conv();
         if (c == null) return;
         c.expanded = !c.expanded;
-        getSharedPreferences("mc", MODE_PRIVATE).edit().putBoolean("exp:" + threadId, c.expanded).apply();
+        getSharedPreferences("mc", MODE_PRIVATE).edit().putBoolean("act:" + threadId, c.expanded).apply();
         renderAll();
     }
 

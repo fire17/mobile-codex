@@ -246,7 +246,7 @@ final class ExecEngine {
                 for (int i = 0; ch != null && i < ch.length(); i++) {
                     JSONObject f = ch.optJSONObject(i);
                     if (sb.length() > 0) sb.append('\n');
-                    sb.append(f.optString("kind")).append(' ').append(f.optString("path"));
+                    sb.append(Cards.verb(f.optString("kind"))).append(' ').append(f.optString("path"));
                 }
                 it.title = sb.toString();
                 break;
@@ -255,6 +255,7 @@ final class ExecEngine {
                 it = c.item(id, "mcpToolCall");
                 it.title = j.optString("server") + " · " + j.optString("tool");
                 it.status = j.optString("status");
+                it.args = LiveMapper.argsText(j.opt("arguments"));
                 if (done) {
                     it.text.setLength(0);
                     Object e = j.opt("error"), r = j.opt("result");
@@ -286,7 +287,7 @@ final class ExecEngine {
                 it = c.item(id, t);
                 if (it.title.isEmpty()) it.title = t;
         }
-        it.done = done;
+        if (done) it.finish(); else it.done = false;
         if ("userMessage".equals(it.type) || "agentMessage".equals(it.type)) it.done = true;
     }
 

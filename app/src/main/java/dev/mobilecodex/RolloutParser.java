@@ -33,6 +33,7 @@ final class RolloutParser {
     boolean turnEnded;                                        // set when a turn ends; the engine clears it
     private final Set<String> turnAssistant = new HashSet<>(); // assistant texts already shown in this turn
     private final Set<String> turnReasoning = new HashSet<>();
+    private String turnId = "t";                              // current turn (token card per turn)
 
     boolean apply(CodexService.Conv c, JSONObject line) {
         String type = line.optString("type");
@@ -95,13 +96,21 @@ final class RolloutParser {
         if (text.isEmpty() || !turnReasoning.add(text)) return false;
         CodexService.Item it = c.item("r-r-" + offset + "-" + c.items.size(), "reasoning");
         it.text.append(text);
-        it.done = true;
+        it.finish();
         return true;
     }
 
     private void newTurn() {
         turnAssistant.clear();
         turnReasoning.clear();
+    }
+
+    /** The card of a tool call (created by function_call / custom_tool_call; item ids equal call ids). */
+    private CodexService.Item callCard(CodexService.Conv c, String callId, String type) {
+        String id = callItem.get(callId);
+        CodexService.Item it = c.item(id != null ? id : "r-c-" + callId, type);
+        callItem.put(callId, it.id);
+        return it;
     }
 
     // ------------------------------------------------------------ event_msg
@@ -112,6 +121,7 @@ final class RolloutParser {
             case "task_started":   // EventMsg::TurnStarted, serde rename "task_started" alias "turn_started" (protocol.rs:1605)
             case "turn_started":
                 newTurn();
+                if (!p.optString("turn_id").isEmpty()) turnId = p.optString("turn_id");
                 c.state = "running";
                 if (p.has("model_context_window") && !p.isNull("model_context_window")) c.contextWindow = p.optLong("model_context_window", c.contextWindow);
                 return true;
@@ -119,15 +129,22 @@ final class RolloutParser {
             case "turn_complete": {
                 String last = p.isNull("last_agent_message") ? "" : p.optString("last_agent_message", "");
                 assistant(c, last); // only if no copy of it was shown in this turn (TurnCompleteEvent.last_agent_message, protocol.rs:2501)
+                LiveMapper.closeOpen(c);
                 c.state = "idle";
                 turnEnded = true;
                 return true;
             }
-            case "turn_aborted":
+            case "turn_aborted": {  // TurnAbortedEvent {turn_id, reason: interrupted|replaced|review_ended|budget_limited, error?}
+                LiveMapper.closeOpen(c);
                 c.state = "idle";
                 turnEnded = true;
-                c.info("info", "Stopped.");
+                String reason = p.optString("reason", "interrupted");
+                JSONObject err = p.optJSONObject("error");
+                LiveMapper.interrupt(c, "interrupted".equals(reason) ? "interrupted" : "turn ended: " + reason.replace('_', ' '),
+                        "interrupted".equals(reason) ? "Stopped by you (or from the Terminal)." : "Codex ended the turn (" + reason + ")."
+                                + (err == null ? "" : "\n" + err.optString("message")));
                 return true;
+            }
             case "user_message":   // legacy history (UserMessageEvent.message, protocol.rs:2956)
                 return user(c, p.optString("message"));
             case "agent_message":  // legacy history (AgentMessageEvent.message, protocol.rs:2923)
@@ -140,6 +157,7 @@ final class RolloutParser {
                     JSONObject tot = info.optJSONObject("total_token_usage");
                     if (tot != null) c.tokensTotal = tot.optLong("total_tokens", c.tokensTotal);
                     if (info.has("model_context_window") && !info.isNull("model_context_window")) c.contextWindow = info.optLong("model_context_window", c.contextWindow);
+                    LiveMapper.tokens(c, turnId, tot, info.optJSONObject("last_token_usage"), "total_tokens", "input_tokens", "output_tokens", "cached_input_tokens", "reasoning_output_tokens");
                 }
                 return true;
             }
@@ -148,7 +166,31 @@ final class RolloutParser {
                 String itemId = callItem.get(callId);
                 CodexService.Item it = c.item(itemId != null ? itemId : "r-p-" + callId, "fileChange");
                 it.status = p.optBoolean("success", true) ? "completed" : "failed";
-                it.done = true;
+                String[] fc = Cards.fileChanges(p.opt("changes"));
+                if (!fc[0].isEmpty()) it.title = fc[0];
+                if (!fc[1].isEmpty()) it.args = fc[1];
+                String out = (p.optString("stdout") + "\n" + p.optString("stderr")).trim();
+                if (!out.isEmpty()) { it.text.setLength(0); it.text.append(out); }
+                it.finish();
+                return true;
+            }
+            case "mcp_tool_call_end": {  // legacy: {call_id, invocation:{server,tool,arguments}, result: {Ok:CallToolResult}|{Err:msg}}
+                JSONObject inv = p.optJSONObject("invocation");
+                CodexService.Item it = callCard(c, p.optString("call_id"), "mcpToolCall");
+                if (inv != null) { it.title = inv.optString("server") + " · " + inv.optString("tool"); it.args = LiveMapper.argsText(inv.opt("arguments")); }
+                JSONObject r = p.optJSONObject("result");
+                it.text.setLength(0);
+                if (r != null && r.has("Err")) { it.status = "failed"; it.text.append("error: ").append(r.optString("Err")); }
+                else { it.status = "completed"; it.text.append(Cards.resultText(r != null && r.has("Ok") ? r.opt("Ok") : r)); }
+                it.finish();
+                return true;
+            }
+            case "web_search_end": {     // legacy: {call_id, query, action}
+                CodexService.Item it = callCard(c, p.optString("call_id"), "webSearch");
+                it.title = p.optString("query", "web search");
+                JSONObject a = p.optJSONObject("action");
+                if (a != null) { it.text.setLength(0); it.text.append(LiveMapper.webAction(a)); }
+                it.finish();
                 return true;
             }
             case "entered_review_mode":
@@ -156,7 +198,7 @@ final class RolloutParser {
                 CodexService.Item it = c.item("r-" + et + "-" + c.items.size(), et.startsWith("entered") ? "enteredReviewMode" : "exitedReviewMode");
                 Object rv = p.opt("review_output");
                 it.text.append(rv == null || rv == JSONObject.NULL ? "" : rv.toString());
-                it.done = true;
+                it.finish();
                 return true;
             }
             case "context_compacted":
@@ -186,7 +228,80 @@ final class RolloutParser {
             case "Plan": {
                 CodexService.Item it = c.item("r-plan-" + c.items.size(), "plan");
                 it.text.append(item.optString("text"));
-                it.done = true;
+                it.finish();
+                return true;
+            }
+            case "CommandExecution": {  // CommandExecutionItem (snake_case): id == call_id, command [argv], status, aggregated_output, exit_code
+                CodexService.Item it = callCard(c, item.optString("id"), "commandExecution");
+                it.title = LiveMapper.command(item.opt("command"), it.title);
+                it.status = item.optString("status", "completed");
+                if (item.has("exit_code") && !item.isNull("exit_code")) it.exitCode = item.optInt("exit_code");
+                if (item.has("aggregated_output") && !item.isNull("aggregated_output")) {
+                    String o = item.optString("aggregated_output");
+                    it.text.setLength(0);
+                    it.text.append(o.length() > 20000 ? o.substring(o.length() - 20000) : o);
+                }
+                it.finish();
+                return true;
+            }
+            case "FileChange": {        // FileChangeItem: id == call_id, changes {path: {type: add|delete|update, content|unified_diff}}, status
+                CodexService.Item it = callCard(c, item.optString("id"), "fileChange");
+                String[] fc = Cards.fileChanges(item.opt("changes"));
+                if (!fc[0].isEmpty()) it.title = fc[0];
+                if (!fc[1].isEmpty()) it.args = fc[1];
+                it.status = item.isNull("status") ? "completed" : item.optString("status", "completed");
+                String out = ((item.isNull("stdout") ? "" : item.optString("stdout")) + "\n" + (item.isNull("stderr") ? "" : item.optString("stderr"))).trim();
+                if (!out.isEmpty()) { it.text.setLength(0); it.text.append(out); }
+                it.finish();
+                return true;
+            }
+            case "McpToolCall": {       // McpToolCallItem (camelCase): server, tool, arguments, status, result, error
+                CodexService.Item it = callCard(c, item.optString("id"), "mcpToolCall");
+                it.title = item.optString("server") + " · " + item.optString("tool");
+                it.args = LiveMapper.argsText(item.opt("arguments"));
+                it.status = item.optString("status", "completed");
+                Object err = item.opt("error"), res = item.opt("result");
+                it.text.setLength(0);
+                if (err != null && err != JSONObject.NULL) { it.status = "failed"; it.text.append("error: ").append(err instanceof JSONObject ? ((JSONObject) err).optString("message", err.toString()) : err.toString()); }
+                else if (res != null && res != JSONObject.NULL) it.text.append(Cards.resultText(res));
+                it.finish();
+                return true;
+            }
+            case "DynamicToolCall": {   // DynamicToolCallItem: namespace, tool, arguments, status, content_items, success, error
+                CodexService.Item it = callCard(c, item.optString("id"), "dynamicToolCall");
+                String ns = item.isNull("namespace") ? "" : item.optString("namespace");
+                it.title = (ns.isEmpty() ? "" : ns + " · ") + item.optString("tool");
+                it.args = LiveMapper.argsText(item.opt("arguments"));
+                it.status = item.optString("status", "completed");
+                if (item.has("success") && !item.isNull("success") && !item.optBoolean("success")) it.status = "failed";
+                if (item.has("content_items") && !item.isNull("content_items")) { it.text.setLength(0); it.text.append(Cards.resultText(item.opt("content_items"))); }
+                if (item.has("error") && !item.isNull("error")) { it.text.setLength(0); it.text.append("error: ").append(item.optString("error")); }
+                it.finish();
+                return true;
+            }
+            case "WebSearch": {         // WebSearchItem: id, query, action
+                CodexService.Item it = callCard(c, item.optString("id"), "webSearch");
+                it.title = item.optString("query", "web search");
+                JSONObject a = item.optJSONObject("action");
+                if (a != null) { it.text.setLength(0); it.text.append(LiveMapper.webAction(a)); }
+                it.finish();
+                return true;
+            }
+            case "ImageView": {
+                CodexService.Item it = callCard(c, item.optString("id"), "imageView");
+                it.title = item.optString("path");
+                it.finish();
+                return true;
+            }
+            case "ContextCompaction":
+                c.info("info", "Conversation compacted.");
+                return true;
+            case "EnteredReviewMode":
+            case "ExitedReviewMode": {
+                CodexService.Item it = c.item("r-rv-" + item.optString("id", String.valueOf(c.items.size())), item.optString("type").startsWith("Entered") ? "enteredReviewMode" : "exitedReviewMode");
+                it.text.setLength(0);
+                it.text.append(item.optString("review"));
+                it.finish();
                 return true;
             }
             default:
@@ -219,9 +334,36 @@ final class RolloutParser {
             case "function_call":
             case "local_shell_call": {
                 String callId = p.optString("call_id", p.optString("id"));
-                String cmd = commandText(p);
-                CodexService.Item it = c.item("r-c-" + callId, "commandExecution");
-                it.title = cmd;
+                String name = p.optString("name");
+                JSONObject args = null;
+                try { args = new JSONObject(p.optString("arguments", "{}")); } catch (Exception ignored) {}
+                if ("update_plan".equals(name) && args != null) {   // UpdatePlanArgs {explanation?, plan:[{step,status}]}
+                    CodexService.Item it = c.item("r-plan-" + turnId, "plan");
+                    it.text.setLength(0);
+                    it.text.append(Cards.planText(args.optJSONArray("plan"), args.isNull("explanation") ? null : args.optString("explanation", null)));
+                    it.finish();
+                    callItem.put(callId, it.id);
+                    return true;
+                }
+                if ("apply_patch".equals(name) && args != null && args.has("input")) return patch(c, callId, args.optString("input"));
+                boolean shell = "local_shell_call".equals(rt) || name.isEmpty() || name.contains("shell") || name.contains("exec")
+                        || (args != null && (args.has("command") || args.has("cmd")));
+                if ("write_stdin".equals(name) && args != null) {
+                    CodexService.Item it = c.item("r-c-" + callId, "commandExecution");
+                    it.title = "stdin → session " + args.optString("session_id", "?") + (args.optString("chars").isEmpty() ? "" : ": " + Cards.oneLine(args.optString("chars")));
+                    it.status = "inProgress";
+                    callItem.put(callId, it.id);
+                    return true;
+                }
+                CodexService.Item it = c.item("r-c-" + callId, shell ? "commandExecution" : name.startsWith("mcp__") ? "mcpToolCall" : "dynamicToolCall");
+                if (shell) {
+                    it.title = commandText(p);
+                    String wd = args == null ? "" : args.optString("workdir", args.optString("cwd", ""));
+                    if (!wd.isEmpty()) it.args = "cwd: " + wd;
+                } else {
+                    it.title = name.startsWith("mcp__") ? name.substring(5).replaceFirst("__", " · ") : name;
+                    it.args = LiveMapper.argsText(args != null ? args : p.opt("arguments"));
+                }
                 it.status = "inProgress";
                 callItem.put(callId, it.id);
                 return true;
@@ -230,26 +372,12 @@ final class RolloutParser {
                 String callId = p.optString("call_id");
                 String name = p.optString("name");
                 String input = p.optString("input");
-                if ("apply_patch".equals(name)) {
-                    CodexService.Item it = c.item("r-c-" + callId, "fileChange");
-                    StringBuilder files = new StringBuilder();
-                    int add = 0, del = 0;
-                    for (String l : input.split("\n")) {
-                        if (l.startsWith("*** Add File: ") || l.startsWith("*** Update File: ") || l.startsWith("*** Delete File: ")) {
-                            if (files.length() > 0) files.append('\n');
-                            files.append(l.substring(4).replace(" File:", ""));
-                        } else if (l.startsWith("+")) add++;
-                        else if (l.startsWith("-")) del++;
-                    }
-                    it.title = files + "  +" + add + " −" + del;
-                    it.text.setLength(0);
-                    it.text.append(input.length() > 6000 ? input.substring(0, 6000) + "\n…" : input);
-                    callItem.put(callId, it.id);
-                } else {
-                    CodexService.Item it = c.item("r-c-" + callId, "dynamicToolCall");
-                    it.title = name;
-                    callItem.put(callId, it.id);
-                }
+                if ("apply_patch".equals(name)) return patch(c, callId, input);
+                CodexService.Item it = c.item("r-c-" + callId, "dynamicToolCall");
+                it.title = name;
+                it.args = LiveMapper.argsText(input);
+                it.status = "inProgress";
+                callItem.put(callId, it.id);
                 return true;
             }
             case "function_call_output":
@@ -259,26 +387,57 @@ final class RolloutParser {
                 if (itemId == null) return false;
                 CodexService.Item it = c.item(itemId, null);
                 String out = outputText(p.opt("output"));
-                java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?:Exit code|exit_code\"?)\\D{0,3}(-?\\d+)").matcher(out);
-                if (m.find()) { try { it.exitCode = Integer.parseInt(m.group(1)); } catch (Exception ignored) {} }
-                if ("commandExecution".equals(it.type) || "dynamicToolCall".equals(it.type)) {
+                if ("plan".equals(it.type)) return true;
+                java.util.regex.Pattern ec = java.util.regex.Pattern.compile("(?:Exit code|exit_code\"?|exited with code)\\D{0,3}(-?\\d+)");
+                java.util.regex.Matcher m = ec.matcher(out);
+                if (!m.find()) { m = ec.matcher(String.valueOf(p.opt("output"))); if (!m.find()) m = null; }  // shell tool: {output, metadata:{exit_code}}
+                if (m != null && "commandExecution".equals(it.type)) { try { it.exitCode = Integer.parseInt(m.group(1)); } catch (Exception ignored) {} }
+                if (!"fileChange".equals(it.type)) {
                     it.text.setLength(0);
                     it.text.append(out.length() > 16000 ? out.substring(out.length() - 16000) : out);
+                } else if (!out.isEmpty() && !out.equals(it.text.toString())) {
+                    it.text.setLength(0);
+                    it.text.append(out);
                 }
-                it.status = "completed";
-                it.done = true;
+                boolean running = "commandExecution".equals(it.type) && it.exitCode == null && out.matches("(?s).*Process running with session ID.*");
+                if (!running) { it.status = it.exitCode != null && it.exitCode != 0 ? "failed" : "completed"; it.finish(); }
                 return true;
+            }
+            case "reasoning": {  // ResponseItem::Reasoning {summary:[{type:summary_text, text}]} (deduped against Reasoning / agent_reasoning)
+                JSONArray sum = p.optJSONArray("summary");
+                return sum != null && sum.length() > 0 && reasoning(c, LiveMapper.joinStrings(sum));
             }
             case "web_search_call": {
                 JSONObject action = p.optJSONObject("action");
                 CodexService.Item it = c.item("r-w-" + p.optString("id", String.valueOf(c.items.size())), "webSearch");
                 it.title = action == null ? "web search" : action.optString("query", action.optString("url", "web search"));
-                it.done = true;
+                if (action != null) { it.text.setLength(0); it.text.append(LiveMapper.webAction(action)); }
+                it.finish();
                 return true;
             }
             default:
                 return false;
         }
+    }
+
+    /** apply_patch input ("*** Begin Patch … *** Update File: x …") -> file change card with the patch as diff. */
+    private boolean patch(CodexService.Conv c, String callId, String input) {
+        CodexService.Item it = c.item("r-c-" + callId, "fileChange");
+        StringBuilder files = new StringBuilder();
+        int add = 0, del = 0;
+        for (String l : input.split("\n")) {
+            if (l.startsWith("*** Add File: ") || l.startsWith("*** Update File: ") || l.startsWith("*** Delete File: ")) {
+                if (files.length() > 0) files.append('\n');
+                String kind = l.startsWith("*** Add") ? "add" : l.startsWith("*** Delete") ? "delete" : "edit";
+                files.append(kind).append(' ').append(l.substring(l.indexOf(": ") + 2).trim());
+            } else if (l.startsWith("+")) add++;
+            else if (l.startsWith("-")) del++;
+        }
+        it.title = files.length() == 0 ? "apply patch" : files + (files.indexOf("\n") < 0 ? "  +" + add + " −" + del : "");
+        it.args = input.length() > 12000 ? input.substring(0, 12000) + "\n…" : input;
+        it.status = "inProgress";
+        callItem.put(callId, it.id);
+        return true;
     }
 
     static String commandText(JSONObject p) {
@@ -321,6 +480,7 @@ final class RolloutParser {
         }
         String s = o.toString();
         if (s.startsWith("{")) { try { return outputText(new JSONObject(s)); } catch (Exception ignored) {} }
+        if (s.startsWith("[{")) { try { String t = outputText(new JSONArray(s)); if (!t.isEmpty()) return t; } catch (Exception ignored) {} }
         return s;
     }
 }

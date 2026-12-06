@@ -78,5 +78,11 @@ jobs:
           echo "publishing to release tag: $TAG"
           gh release create "$TAG" mobile-codex.apk --prerelease --target "$GITHUB_SHA" --title "$TITLE" --notes "Rolling build of ${GITHUB_SHA}" \
             || gh release upload "$TAG" mobile-codex.apk --clobber
+          # the upload path only replaces the file: stamp which build this is (title + notes) on every main build
+          if [ "$GITHUB_REF_NAME" = main ]; then
+            VC=$((100 + GITHUB_RUN_NUMBER))
+            gh release edit latest --title "Mobile Codex 0.${GITHUB_RUN_NUMBER} (vc ${VC})" \
+              --notes "Build ${GITHUB_SHA::7} · versionCode ${VC} · versionName 0.${GITHUB_RUN_NUMBER} · run ${GITHUB_RUN_ID} · $(date -u '+%Y-%m-%d %H:%M UTC')"
+          fi
 
   # userland-repro (proot isolation repro) lives in isolation.yml: path-filtered + nightly, never blocks the APK.

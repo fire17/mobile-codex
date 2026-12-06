@@ -185,4 +185,119 @@ public class RolloutParserTest {
         assertEquals(java.util.Arrays.asList("Yo!"), texts(c, "agentMessage"));
         assertEquals("Yo yo", c.title);
     }
+
+    // ------------------------------------------------------------ every persisted event -> its card
+
+    private static CodexService.Item only(CodexService.Conv c, String type) {
+        CodexService.Item found = null;
+        int n = 0;
+        for (CodexService.Item it : c.items) if (type.equals(it.type)) { found = it; n++; }
+        assertEquals("one " + type + " card", 1, n);
+        return found;
+    }
+
+    private static String fnCall(String name, String callId, String args) {
+        return ri("{\"type\":\"function_call\",\"name\":\"" + name + "\",\"arguments\":" + JSONObject.quote(args) + ",\"call_id\":\"" + callId + "\"}");
+    }
+    private static String fnOut(String callId, String out) {
+        return ri("{\"type\":\"function_call_output\",\"call_id\":\"" + callId + "\",\"output\":" + JSONObject.quote(out) + "}");
+    }
+
+    /** exec_command call + output (exit code in the output text) + paginated CommandExecution item: ONE card, exit 0. */
+    @Test public void commandCardFromRollout() throws Exception {
+        CodexService.Conv c = conv();
+        RolloutParser p = new RolloutParser();
+        feed(c, p, taskStarted("t1"), fnCall("exec_command", "call_1", "{\"cmd\":\"npm test\",\"workdir\":\"/home/codex1/work\"}"));
+        CodexService.Item it = only(c, "commandExecution");
+        assertEquals("$ npm test", Cards.of(it).header());
+        assertEquals(Cards.RUNNING, Cards.of(it).state);
+        feed(c, p, fnOut("call_1", "Chunk ID: 1\nWall time: 2.1 seconds\nProcess exited with code 0\nOutput:\nTests: 2 passed\n"),
+                ev("{\"type\":\"item_completed\",\"thread_id\":\"" + SID + "\",\"turn_id\":\"t1\",\"item\":{\"type\":\"CommandExecution\",\"id\":\"call_1\","
+                        + "\"command\":[\"/bin/bash\",\"-lc\",\"npm test\"],\"cwd\":\"/home/codex1/work\",\"parsed_cmd\":[],\"source\":\"agent\",\"status\":\"completed\","
+                        + "\"aggregated_output\":\"Tests: 2 passed\\n\",\"exit_code\":0}}"));
+        it = only(c, "commandExecution");
+        Cards.Card k = Cards.of(it);
+        assertEquals("$ npm test  [exit 0]", k.header());
+        assertEquals(Cards.DONE, k.state);
+        assertTrue(k.body, k.body.contains("Tests: 2 passed"));
+    }
+
+    @Test public void failedCommandFromLegacyShellOutput() throws Exception {
+        CodexService.Conv c = conv();
+        RolloutParser p = new RolloutParser();
+        feed(c, p, taskStarted("t1"), fnCall("shell", "call_2", "{\"command\":[\"bash\",\"-lc\",\"false\"]}"),
+                fnOut("call_2", "{\"output\":\"\",\"metadata\":{\"exit_code\":1,\"duration_seconds\":0.1}}"));
+        Cards.Card k = Cards.of(only(c, "commandExecution"));
+        assertEquals("$ false  [exit 1]", k.header());
+        assertEquals(Cards.ERROR, k.state);
+    }
+
+    /** apply_patch (freeform) -> ✎ edit path +a −d, body = the patch, done after its output. */
+    @Test public void patchCardFromRollout() throws Exception {
+        CodexService.Conv c = conv();
+        RolloutParser p = new RolloutParser();
+        String patch = "*** Begin Patch\n*** Update File: src/app.ts\n@@\n-const a = 1;\n+const a = 2;\n*** End Patch";
+        feed(c, p, taskStarted("t1"), ri("{\"type\":\"custom_tool_call\",\"status\":\"completed\",\"call_id\":\"call_p\",\"name\":\"apply_patch\",\"input\":" + JSONObject.quote(patch) + "}"));
+        Cards.Card k = Cards.of(only(c, "fileChange"));
+        assertEquals("✎ edit src/app.ts  +1 −1", k.header());
+        assertTrue(k.body.contains("+const a = 2;"));
+        feed(c, p, ri("{\"type\":\"custom_tool_call_output\",\"call_id\":\"call_p\",\"output\":\"Success. Updated the following files:\\nM src/app.ts\\n\"}"));
+        k = Cards.of(only(c, "fileChange"));
+        assertEquals(Cards.DONE, k.state);
+        assertTrue(k.body.contains("Success. Updated"));
+    }
+
+    /** Paginated FileChange item (changes map {path: {type, unified_diff|content}}) merges into the call's card. */
+    @Test public void pagedFileChangeItem() throws Exception {
+        CodexService.Conv c = conv();
+        RolloutParser p = new RolloutParser();
+        feed(c, p, taskStarted("t1"), ev("{\"type\":\"item_completed\",\"thread_id\":\"" + SID + "\",\"turn_id\":\"t1\",\"item\":{\"type\":\"FileChange\",\"id\":\"call_f\","
+                + "\"changes\":{\"notes.md\":{\"type\":\"add\",\"content\":\"hello\\nworld\"}},\"status\":\"completed\"}}"));
+        Cards.Card k = Cards.of(only(c, "fileChange"));
+        assertEquals("✎ add notes.md  +2 −0", k.header());
+        assertTrue(k.body, k.body.contains("+hello"));
+    }
+
+    /** update_plan -> ☰ plan with steps; MCP call -> ⚙ with args + result; web search -> 🔎. */
+    @Test public void planMcpAndSearchFromRollout() throws Exception {
+        CodexService.Conv c = conv();
+        RolloutParser p = new RolloutParser();
+        feed(c, p, taskStarted("t1"),
+                fnCall("update_plan", "call_u", "{\"explanation\":null,\"plan\":[{\"step\":\"Read\",\"status\":\"completed\"},{\"step\":\"Fix\",\"status\":\"in_progress\"}]}"),
+                fnOut("call_u", "Plan updated"),
+                fnCall("mcp__github__search_issues", "call_m", "{\"q\":\"bug\"}"),
+                fnOut("call_m", "[{\"type\":\"text\",\"text\":\"3 issues\"}]"),
+                ri("{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"proot unix socket\"}}"));
+        Cards.Card plan = Cards.of(only(c, "plan"));
+        assertEquals("☰ plan  1/2", plan.header());
+        assertEquals("☑ Read\n▶ Fix", plan.body);
+        Cards.Card mcp = Cards.of(only(c, "mcpToolCall"));
+        assertEquals("⚙ tool: github · search_issues", mcp.header());
+        assertTrue(mcp.body, mcp.body.contains("\"q\": \"bug\""));
+        assertTrue(mcp.body, mcp.body.contains("result:\n3 issues"));
+        assertEquals(Cards.DONE, mcp.state);
+        assertEquals("🔎 search: proot unix socket", Cards.of(only(c, "webSearch")).header());
+    }
+
+    /** token_count -> Σ card for the turn (updated in place); turn_aborted -> ■ interrupted, running cards closed. */
+    @Test public void tokensAndInterruptFromRollout() throws Exception {
+        CodexService.Conv c = conv();
+        RolloutParser p = new RolloutParser();
+        feed(c, p, taskStarted("t1"), tokenCount(12000), tokenCount(31443), fnCall("exec_command", "call_s", "{\"cmd\":\"sleep 100\"}"),
+                ev("{\"type\":\"turn_aborted\",\"turn_id\":\"t1\",\"reason\":\"interrupted\"}"));
+        Cards.Card tok = Cards.of(only(c, "tokens"));
+        assertTrue(tok.header(), tok.header().startsWith("Σ 31,443 tokens · 12% ctx"));
+        assertEquals("■ interrupted", Cards.of(only(c, "interrupt")).header());
+        assertTrue(only(c, "commandExecution").done);
+        assertEquals("idle", c.state);
+    }
+
+    /** Reasoning summary from a paged Reasoning item shows as a 💭 card titled by its bold heading. */
+    @Test public void reasoningCardFromRollout() throws Exception {
+        CodexService.Conv c = conv();
+        RolloutParser p = new RolloutParser();
+        feed(c, p, taskStarted("t1"), ri("{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"**Inspecting files**\\n\\nLooking.\"}],\"encrypted_content\":\"x\"}"),
+                ev("{\"type\":\"item_completed\",\"thread_id\":\"" + SID + "\",\"turn_id\":\"t1\",\"item\":{\"type\":\"Reasoning\",\"id\":\"rs_1\",\"summary_text\":[\"**Inspecting files**\\n\\nLooking.\"],\"raw_content\":[]}}"));
+        assertEquals("💭 Inspecting files", Cards.of(only(c, "reasoning")).header());
+    }
 }

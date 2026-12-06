@@ -37,9 +37,14 @@ public class CodexService extends Service implements AppServer.Handler {
         final StringBuilder text = new StringBuilder();   // message text / reasoning summary / command output
         String title = "";    // command line, tool name, file list ...
         String status = "";   // inProgress, completed, failed ...
+        String args = "";     // tool call arguments (pretty JSON), shown above the result
         Integer exitCode;
         boolean done;
+        boolean open;         // card expanded in the UI (kept here so it survives re-rendering)
+        long started = System.currentTimeMillis();
+        long ended;           // set when the item completes (card shows the duration)
         Item(String id, String type) { this.id = id; this.type = type; }
+        void finish() { done = true; if (ended == 0) ended = System.currentTimeMillis(); }
     }
 
     static final class Approval {
@@ -64,11 +69,15 @@ public class CodexService extends Service implements AppServer.Handler {
         String state = "idle";          // running, idle, approval, error, notLoaded
         String turnId;
         String lastError;
+        String activity;                // transient status line hint (e.g. "retrying: …")
+        boolean errorShown;             // an error card was already added for this turn
+        boolean live;                   // events arrive from the shared app-server (live stream)
         long lastActivity = System.currentTimeMillis();
         long tokensTotal, contextWindow;
         boolean loaded, expanded;
         final List<Item> items = new ArrayList<>();
         final Map<String, Item> byId = new LinkedHashMap<>();
+        final LiveMapper mapper = new LiveMapper();   // app-server events -> items (App Server engine and the live stream)
         Conv(String id) { this.id = id; }
 
         Item item(String id, String type) {
@@ -443,7 +452,7 @@ public class CodexService extends Service implements AppServer.Handler {
             if (turns != null && c.items.isEmpty()) {
                 for (int i = 0; i < turns.length(); i++) {
                     JSONArray items = turns.optJSONObject(i).optJSONArray("items");
-                    for (int j = 0; items != null && j < items.length(); j++) applyItem(c, items.optJSONObject(j), true);
+                    for (int j = 0; items != null && j < items.length(); j++) c.mapper.item(c, items.optJSONObject(j), true);
                 }
             }
             changed(c.id);
@@ -673,112 +682,13 @@ public class CodexService extends Service implements AppServer.Handler {
 
     private void handle(String method, JSONObject p) {
         String tid = p.optString("threadId", null);
+        if (tid == null && p.optJSONObject("thread") != null) tid = p.optJSONObject("thread").optString("id", null);
         Conv c = tid == null ? null : convs.get(tid);
-        switch (method) {
-            case "thread/started": {
-                JSONObject t = p.optJSONObject("thread");
-                if (t != null && convs.containsKey(t.optString("id"))) applyStatus(convs.get(t.optString("id")), t.optJSONObject("status"));
-                return;
-            }
-            case "thread/status/changed":
-                if (c != null) { applyStatus(c, p.optJSONObject("status")); refreshForeground(); changed(tid); changed(null); }
-                return;
-            case "thread/name/updated":
-                if (c != null && !p.isNull("name")) { c.title = p.optString("name", c.title); changed(null); }
-                return;
-            case "turn/started": {
-                if (c == null) return;
-                JSONObject turn = p.optJSONObject("turn");
-                if (turn != null) c.turnId = turn.optString("id", c.turnId);
-                c.state = "running";
-                refreshForeground();
-                changed(tid);
-                changed(null);
-                return;
-            }
-            case "turn/completed": {
-                if (c == null) return;
-                JSONObject turn = p.optJSONObject("turn");
-                String st = turn == null ? "completed" : turn.optString("status", "completed");
-                if ("failed".equals(st)) {
-                    JSONObject e = turn.optJSONObject("error");
-                    c.lastError = e == null ? "Turn failed" : e.optString("message", "Turn failed");
-                    c.info("error", c.lastError);
-                    c.state = "error";
-                } else {
-                    if ("interrupted".equals(st)) c.info("info", "Stopped.");
-                    c.state = "idle";
-                }
-                c.lastActivity = System.currentTimeMillis();
-                refreshForeground();
-                changed(tid);
-                changed(null);
-                return;
-            }
-            case "item/started":
-            case "item/completed":
-                if (c == null) return;
-                applyItem(c, p.optJSONObject("item"), "item/completed".equals(method));
-                c.lastActivity = System.currentTimeMillis();
-                changed(tid);
-                return;
-            case "item/agentMessage/delta":
-                if (c == null) return;
-                c.item(p.optString("itemId"), "agentMessage").text.append(p.optString("delta"));
-                changed(tid);
-                return;
-            case "item/reasoning/summaryTextDelta":
-            case "item/reasoning/textDelta":
-                if (c == null) return;
-                c.item(p.optString("itemId"), "reasoning").text.append(p.optString("delta"));
-                changed(tid);
-                return;
-            case "item/reasoning/summaryPartAdded":
-                if (c == null) return;
-                Item r = c.item(p.optString("itemId"), "reasoning");
-                if (r.text.length() > 0) r.text.append("\n\n");
-                changed(tid);
-                return;
-            case "item/commandExecution/outputDelta":
-            case "item/fileChange/outputDelta":
-                if (c == null) return;
-                Item it = c.item(p.optString("itemId"), method.contains("command") ? "commandExecution" : "fileChange");
-                it.text.append(p.optString("delta"));
-                if (it.text.length() > 20000) it.text.delete(0, it.text.length() - 16000);
-                changed(tid);
-                return;
-            case "item/plan/delta":
-                if (c == null) return;
-                c.item(p.optString("itemId"), "plan").text.append(p.optString("delta"));
-                changed(tid);
-                return;
-            case "thread/tokenUsage/updated": {
-                if (c == null) return;
-                JSONObject u = p.optJSONObject("tokenUsage");
-                if (u != null) {
-                    JSONObject total = u.optJSONObject("total");
-                    if (total != null) c.tokensTotal = total.optLong("totalTokens", c.tokensTotal);
-                    if (!u.isNull("modelContextWindow")) c.contextWindow = u.optLong("modelContextWindow", c.contextWindow);
-                }
-                changed(tid);
-                return;
-            }
-            case "thread/compacted":
-                if (c != null) { c.info("info", "Conversation compacted."); changed(tid); }
-                return;
-            case "error": {
-                if (c == null) return;
-                JSONObject e = p.optJSONObject("error");
-                String msg = e != null ? e.optString("message", "Error") : p.optString("message", "Error");
-                c.info("error", msg);
-                changed(tid);
-                return;
-            }
-            case "model/rerouted":
-                if (c != null) { c.info("info", "Model rerouted to " + p.optString("toModel", p.optString("model", "?"))); changed(tid); }
-                return;
-            default:
-        }
+        if (c == null) return;
+        int what = c.mapper.apply(c, method, p);
+        if (what == LiveMapper.NONE) return;
+        if (what == LiveMapper.LIST) { refreshForeground(); changed(tid); changed(null); }
+        else changed(tid);
     }
 
     private void applyStatus(Conv c, JSONObject st) {
@@ -795,103 +705,6 @@ public class CodexService extends Service implements AppServer.Handler {
             c.state = "notLoaded";
         } else if ("idle".equals(type) && !"error".equals(c.state)) {
             c.state = "idle";
-        }
-    }
-
-    /** Maps a ThreadItem JSON (tagged by "type") into our Item. */
-    private void applyItem(Conv c, JSONObject j, boolean completed) {
-        if (j == null) return;
-        String type = j.optString("type", "unknown");
-        Item it = c.item(j.optString("id", "x-" + System.nanoTime()), type);
-        it.done = completed;
-        switch (type) {
-            case "userMessage": {
-                JSONArray content = j.optJSONArray("content");
-                StringBuilder sb = new StringBuilder();
-                for (int i = 0; content != null && i < content.length(); i++) {
-                    JSONObject in = content.optJSONObject(i);
-                    if (in != null && "text".equals(in.optString("type"))) sb.append(in.optString("text"));
-                }
-                it.text.setLength(0);
-                it.text.append(sb);
-                if ("New chat".equals(c.title) && sb.length() > 0) c.title = oneLine(sb.toString());
-                break;
-            }
-            case "agentMessage":
-                if (completed || it.text.length() == 0) { it.text.setLength(0); it.text.append(j.optString("text")); }
-                break;
-            case "reasoning": {
-                JSONArray sum = j.optJSONArray("summary");
-                if (completed && sum != null && sum.length() > 0) {
-                    it.text.setLength(0);
-                    for (int i = 0; i < sum.length(); i++) { if (i > 0) it.text.append("\n\n"); it.text.append(sum.optString(i)); }
-                }
-                break;
-            }
-            case "commandExecution":
-                it.title = j.optString("command", it.title);
-                it.status = j.optString("status", it.status);
-                if (!j.isNull("exitCode") && j.has("exitCode")) it.exitCode = j.optInt("exitCode");
-                if (completed && !j.isNull("aggregatedOutput") && j.has("aggregatedOutput")) {
-                    it.text.setLength(0);
-                    String o = j.optString("aggregatedOutput");
-                    it.text.append(o.length() > 16000 ? o.substring(o.length() - 16000) : o);
-                }
-                break;
-            case "fileChange": {
-                it.status = j.optString("status", it.status);
-                JSONArray ch = j.optJSONArray("changes");
-                StringBuilder t = new StringBuilder();
-                StringBuilder diff = new StringBuilder();
-                for (int i = 0; ch != null && i < ch.length(); i++) {
-                    JSONObject f = ch.optJSONObject(i);
-                    JSONObject kind = f.optJSONObject("kind");
-                    String k = kind == null ? f.optString("kind") : kind.optString("type");
-                    String d = f.optString("diff");
-                    int add = 0, del = 0;
-                    for (String line : d.split("\n")) {
-                        if (line.startsWith("+") && !line.startsWith("+++")) add++;
-                        else if (line.startsWith("-") && !line.startsWith("---")) del++;
-                    }
-                    if (t.length() > 0) t.append('\n');
-                    t.append(k).append(' ').append(f.optString("path")).append("  +").append(add).append(" −").append(del);
-                    diff.append(d.length() > 4000 ? d.substring(0, 4000) + "\n…" : d).append('\n');
-                }
-                it.title = t.toString();
-                if (completed) { it.text.setLength(0); it.text.append(diff); }
-                break;
-            }
-            case "mcpToolCall":
-                it.title = j.optString("server") + " · " + j.optString("tool");
-                it.status = j.optString("status", it.status);
-                if (completed) {
-                    it.text.setLength(0);
-                    Object err = j.opt("error");
-                    Object res = j.opt("result");
-                    it.text.append(err != null && err != JSONObject.NULL ? "error: " + err : res == null || res == JSONObject.NULL ? "" : res.toString());
-                    if (it.text.length() > 4000) it.text.setLength(4000);
-                }
-                break;
-            case "dynamicToolCall":
-                it.title = j.optString("tool");
-                it.status = j.optString("status", it.status);
-                break;
-            case "webSearch":
-                it.title = j.optString("query", "web search");
-                break;
-            case "plan":
-                if (completed) { it.text.setLength(0); it.text.append(j.optString("text")); }
-                break;
-            case "enteredReviewMode":
-            case "exitedReviewMode":
-                it.text.setLength(0);
-                it.text.append(j.optString("review"));
-                break;
-            case "contextCompaction":
-                it.title = "Context compacted";
-                break;
-            default:
-                if (it.title.isEmpty()) it.title = type;
         }
     }
 
