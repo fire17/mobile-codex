@@ -7,6 +7,7 @@ name: codex-i686
 on:
   workflow_dispatch:
   push:
+    branches: [main]   # a new branch counts every file as changed: never run (or upload) from one
     paths:
       - .github/workflows/codex-i686.yml
 

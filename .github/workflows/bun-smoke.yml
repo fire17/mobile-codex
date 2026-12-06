@@ -1,0 +1,21 @@
+name: bun-smoke
+# Generic Bun (musl aarch64) smoke test in the app's proot runtime. No APIPlan code, no real login.
+on:
+  workflow_dispatch:
+    inputs:
+      bun_version:
+        description: Bun version (musl aarch64 release)
+        default: "1.3.4"
+  push:
+    branches: [mobile-codex-api-plan]
+    paths: [scripts/bun-smoke.sh, .github/workflows/bun-smoke.yml]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bun in proot as codex1
+        run: BUN_VERSION="${{ inputs.bun_version || '1.3.4' }}" OUT="$PWD/bun-out" bash scripts/bun-smoke.sh

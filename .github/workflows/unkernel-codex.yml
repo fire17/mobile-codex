@@ -19,6 +19,7 @@ on:
         description: lanes as JSON list
         default: '["node","webkit","chromium"]'
   push:
+    branches: [main]   # a new branch counts every file as changed: never run (or upload) from one
     paths:
       - .github/workflows/unkernel-codex.yml
       - unkernel/**
