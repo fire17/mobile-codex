@@ -101,6 +101,7 @@ final class Profile {
         List<Profile> list = load(c);
         for (int i = list.size() - 1; i >= 0; i--) if (list.get(i).n == n) list.remove(i);
         save(c, list);
+        Opener.history(c).clear(n); // a later account reusing codexN must not inherit this one's open history
     }
 
     /** Label = the account email from account/read; kept in app-private storage only, never logged. */

@@ -156,7 +156,7 @@ public class BrowserActivity extends Activity {
         // the first page's real <title> becomes its history title (not links followed inside the page)
         String real = v.getTitle();
         String u = v.getUrl();
-        if (histKey != null && account > 0 && real != null && !real.isEmpty() && !real.startsWith("http") && u != null && u.equals(startUrl)) {
+        if (histKey != null && account > 0 && real != null && !real.isEmpty() && !real.startsWith("http") && u != null && OpenHistory.webKey(u).equals(OpenHistory.webKey(startUrl))) {
             String k = histKey;
             int n = account;
             new Thread(() -> Opener.history(getApplicationContext()).retitle(n, k, real)).start();
