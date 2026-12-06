@@ -153,6 +153,28 @@ public class CodexService extends Service implements AppServer.Handler {
 
     TmuxEngine tmuxOf(Conv c) { return tmuxFor(c.profileN, "full".equals(c.engine)); }
 
+    // ------------------------------------------------------------ live stream (one shared app-server per account)
+
+    private final Map<Integer, LiveLink> lives = new java.util.HashMap<>();
+
+    /** The account's live link (its own app-server + the chat's client), created on first use. */
+    LiveLink liveFor(Conv c) {
+        if (c == null) return null;
+        LiveLink l = lives.get(c.profileN);
+        if (l == null) {
+            Profile p = c.profileN == 0 ? null : Profile.find(this, c.profileN);
+            if (c.profileN != 0 && p == null) return null;
+            l = new LiveLink(this, p);
+            lives.put(c.profileN, l);
+        }
+        return l;
+    }
+
+    /** Simple engine conversations stream live (Full keeps its own daemon; strict isolation = per-user servers). */
+    boolean liveAllowed(Conv c) {
+        return c != null && "simple".equals(c.engine) && Prefs.live(this);
+    }
+
     static boolean isTui(String e) { return "simple".equals(e) || "full".equals(e); }
 
     static int curN() { return Linux.current == null ? 0 : Linux.current.n; }
@@ -224,6 +246,8 @@ public class CodexService extends Service implements AppServer.Handler {
         if (on == Linux.strict) return;
         for (TmuxEngine t : tmuxes.values()) t.stop();
         tmuxes.clear();
+        for (LiveLink l : lives.values()) l.stop();
+        lives.clear();
         if (server != null) { AppServer old = server; server = null; restarts = 99; old.stop(); }
         exec.stopAll();
         for (Conv c : new ArrayList<>(convs.values())) if (!"exec".equals(c.engine)) convs.remove(c.id);
@@ -249,6 +273,7 @@ public class CodexService extends Service implements AppServer.Handler {
         if (server != null) server.stop();
         exec.stopAll();
         for (TmuxEngine t : tmuxes.values()) t.stop();
+        for (LiveLink l : lives.values()) l.stop();
         if (wake.isHeld()) wake.release();
         super.onDestroy();
     }

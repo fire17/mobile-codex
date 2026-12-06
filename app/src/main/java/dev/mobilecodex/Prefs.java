@@ -32,6 +32,15 @@ final class Prefs {
         c.getSharedPreferences("mc", Context.MODE_PRIVATE).edit().putBoolean("strictIsolation", on).apply();
     }
 
+    /** Live stream through the account's shared app-server (default on; off = follow the session file only). */
+    static boolean live(Context c) {
+        return c.getSharedPreferences("mc", Context.MODE_PRIVATE).getBoolean("liveStream", true);
+    }
+
+    static void setLive(Context c, boolean on) {
+        c.getSharedPreferences("mc", Context.MODE_PRIVATE).edit().putBoolean("liveStream", on).apply();
+    }
+
     static void setEngine(Context c, String e) {
         c.getSharedPreferences("mc", Context.MODE_PRIVATE).edit().putString("engine2", e).apply();
     }

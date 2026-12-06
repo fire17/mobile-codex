@@ -70,6 +70,7 @@ final class TmuxEngine {
         long stopAt;                // Stop: respawn if no turn end within 5 s
         String paneTail = "";       // last captured screen (diagnostics + prompt detection)
         String paneDeadStatus = "";
+        boolean remote;             // the pane runs `codex resume <id> --remote unix://` (a client of the live server)
     }
 
     private final Map<String, Tail> tails = new java.util.concurrent.ConcurrentHashMap<>();
@@ -217,6 +218,7 @@ final class TmuxEngine {
         svc.convs.put(id, c);
         svc.changedAll();
         if (cb != null) cb.done(id, null); // open the native screen right away; it shows "Starting Codex…"
+        if (sessionId != null && svc.liveAllowed(c)) { ensure(() -> goLiveOnResume(c)); return; }
         ensure(() -> launch(c, sessionId, null, null));
     }
 
@@ -226,7 +228,10 @@ final class TmuxEngine {
         t.ready = false;
         t.appliedModel = model;
         t.appliedEffort = effort;
-        String cmd = Linux.quote(codexCmd(model, effort, resumeArg));
+        // live: the TUI joins the thread on the account's shared app-server (never a 2nd writer of the same thread)
+        LiveLink link = c.live && c.sessionId != null ? svc.liveFor(c) : null;
+        t.remote = link != null && link.up();
+        String cmd = Linux.quote(t.remote ? link.tuiCommand(full ? PKG_DIR + "/bin/codex" : Linux.CODEX, c.sessionId) : codexCmd(model, effort, resumeArg));
         String name = sessionName(c.id);
         new Thread(() -> {
             String out = capture(TMUX + " has-session -t " + name + " 2>/dev/null"
@@ -249,6 +254,13 @@ final class TmuxEngine {
     }
 
     void close(CodexService.Conv c) {
+        if (c.live && c.sessionId != null) {
+            LiveLink link = svc.liveFor(c);
+            if (link != null) {
+                link.threads.remove(c.sessionId);
+                try { link.call("thread/unsubscribe", new JSONObject().put("threadId", c.sessionId), null); } catch (Exception ignored) {}
+            }
+        }
         svc.convs.remove(c.id);
         stopTail(tails.remove(c.id));
         new Thread(() -> capture(TMUX + " kill-session -t " + sessionName(c.id) + " 2>/dev/null")).start();
@@ -260,6 +272,22 @@ final class TmuxEngine {
         CodexService.Item u = c.item("local-u-" + System.nanoTime(), "userMessage");
         u.text.append(text);
         u.done = true;
+        if (svc.liveAllowed(c) && !(text.startsWith("/") && !text.contains("\n"))) {
+            c.mapper.pendingEcho.add(text.trim());
+            c.state = "running";
+            c.lastActivity = System.currentTimeMillis();
+            c.activity = c.live ? null : "connecting the live stream…";
+            svc.refreshForeground();
+            svc.changedConv(c.id);
+            svc.changedAll();
+            liveSend(c, t, text);
+            return;
+        }
+        sendTui(c, t, text);
+    }
+
+    /** Old path: paste into the TUI, the chat follows the rollout. */
+    private void sendTui(CodexService.Conv c, Tail t, String text) {
         t.parser.pendingEcho.add(text.trim());
         c.state = "running";
         c.lastActivity = System.currentTimeMillis();
@@ -283,6 +311,103 @@ final class TmuxEngine {
         svc.refreshForeground();
         svc.changedConv(c.id);
         svc.changedAll();
+    }
+
+    // ------------------------------------------------------------ live stream (shared app-server)
+
+    /**
+     * Binds the conversation to its thread on the account's live server (thread/start for a new chat, thread/resume
+     * otherwise), starts the turn there, then (re)starts the tmux TUI as a --remote client of the same thread.
+     * Any failure falls back to the paste + rollout path, once noted in the chat.
+     */
+    private void liveSend(CodexService.Conv c, Tail t, String text) {
+        bindLive(c, t, err -> {
+            if (err != null) {
+                c.mapper.pendingEcho.remove(text.trim());
+                c.activity = null;
+                LiveLink link = svc.liveFor(c);
+                if (link != null && !link.unavailableNoted) {
+                    link.unavailableNoted = true;
+                    c.info("info", "Live stream unavailable (" + Cards.clip(Cards.oneLine(err), 160) + "); following the session file instead.");
+                }
+                sendTui(c, t, text);
+                return;
+            }
+            JSONObject p = new JSONObject();
+            try {
+                p.put("threadId", c.sessionId).put("input", new JSONArray().put(new JSONObject().put("type", "text").put("text", text)));
+                if (c.nextModel != null) p.put("model", c.nextModel);
+                if (c.nextEffort != null) p.put("effort", c.nextEffort);
+            } catch (Exception ignored) {}
+            c.activity = null;
+            svc.liveFor(c).call("turn/start", p, (r, e2) -> {
+                if (e2 != null) {
+                    c.state = "error";
+                    c.lastError = e2;
+                    c.info("error", e2);
+                } else {
+                    JSONObject turn = r == null ? null : r.optJSONObject("turn");
+                    if (turn != null) c.turnId = turn.optString("id", c.turnId);
+                    if (c.nextModel != null) c.model = c.nextModel;
+                    if (c.nextEffort != null) c.effort = c.nextEffort;
+                    // the Terminal's TUI joins the same thread (after the turn started: the thread now has a rollout)
+                    if (!t.remote) main.postDelayed(() -> { if (c.live && svc.convs.containsKey(c.id)) launch(c, c.sessionId, null, null); }, 1200);
+                }
+                svc.refreshForeground();
+                svc.changedConv(c.id);
+                svc.changedAll();
+            });
+        });
+    }
+
+    /** Subscribes this conversation to its thread on the live server (main thread). cb(null) = bound. */
+    private void bindLive(CodexService.Conv c, Tail t, LiveLink.Ready cb) {
+        LiveLink link = svc.liveFor(c);
+        if (link == null) { cb.done("not available for this account"); return; }
+        link.ensure(err -> {
+            if (err != null) { cb.done(err); return; }
+            if (c.live && c.sessionId != null && link.threads.get(c.sessionId) == c) { cb.done(null); return; }
+            // one writer per thread: a TUI that owns the thread in its own process stops before the server loads it
+            if (!t.remote) new Thread(() -> capture(TMUX + " respawn-pane -k -t " + sessionName(c.id) + " 'exec sleep 86400' 2>/dev/null")).start();
+            JSONObject p = new JSONObject();
+            try {
+                p.put("cwd", prof == null ? "/root/work" : prof.workDir()).put("approvalPolicy", "never").put("sandbox", "danger-full-access");
+                if (c.sessionId != null) p.put("threadId", c.sessionId);
+                if (c.nextModel != null) p.put("model", c.nextModel);
+            } catch (Exception ignored) {}
+            boolean resume = c.sessionId != null;
+            link.call(resume ? "thread/resume" : "thread/start", p, (r, e2) -> {
+                if (e2 != null || r == null || r.optJSONObject("thread") == null) { cb.done(e2 == null ? "no thread" : e2); return; }
+                String id = r.optJSONObject("thread").optString("id");
+                if (!resume) { c.sessionId = id; Prefs.rememberSessionEngine(svc, id, c.engine); }
+                if (!r.isNull("model") && !r.optString("model").isEmpty()) c.model = r.optString("model");
+                if (resume && c.items.isEmpty()) LiveLink.history(c, r);
+                link.threads.put(c.sessionId, c);
+                c.live = true;
+                if ("starting".equals(c.state)) c.state = "idle";
+                svc.changedConv(c.id);
+                svc.changedAll();
+                cb.done(null);
+            });
+        });
+    }
+
+    /**
+     * A resumed conversation goes live right away (the Terminal's turns stream into the chat from the start): the
+     * server loads the thread, then the TUI joins it as a --remote client. Without the live server: the plain TUI.
+     */
+    private void goLiveOnResume(CodexService.Conv c) {
+        Tail t = tail(c.id);
+        bindLive(c, t, err -> {
+            if (err != null) {
+                LiveLink link = svc.liveFor(c);
+                if (link != null && !link.unavailableNoted) {
+                    link.unavailableNoted = true;
+                    c.info("info", "Live stream unavailable (" + Cards.clip(Cards.oneLine(err), 160) + "); following the session file instead.");
+                }
+            }
+            launch(c, c.sessionId, null, null);
+        });
     }
 
     /** Types a Codex slash command (e.g. "/compact") into the TUI. */
@@ -314,6 +439,12 @@ final class TmuxEngine {
      */
     void interrupt(CodexService.Conv c) {
         Tail t = tail(c.id);
+        LiveLink link = c.live ? svc.liveFor(c) : null;
+        if (link != null && link.up() && c.turnId != null) {
+            try { link.call("turn/interrupt", new JSONObject().put("threadId", c.sessionId).put("turnId", c.turnId), null); } catch (Exception ignored) {}
+            t.pendingSends.clear();
+            return;   // turn/completed {status: interrupted} sets the state and adds the ■ card
+        }
         boolean wasRunning = "running".equals(c.state) || "starting".equals(c.state);
         t.stopAt = wasRunning ? System.currentTimeMillis() : 0; // only a running turn needs the respawn fallback
         t.pendingSends.clear();
@@ -486,7 +617,7 @@ final class TmuxEngine {
 
     /** One diagnostic bubble when a send produces nothing (no rollout within 20 s, or the screen never changed). */
     private boolean watchdog(CodexService.Conv c, Tail t, String[] v, long now) {
-        if (t.diagShown || t.firstSendAt == 0) return false;
+        if (t.diagShown || t.firstSendAt == 0 || c.live) return false;
         boolean noRollout = t.rolloutPath == null && now - t.firstSendAt > 20000;
         boolean frozen = t.lastSendAt > 0 && now - t.lastSendAt > 20000 && t.paneAtSend != null && t.paneAtSend.equals(t.paneTail)
                 && "running".equals(c.state);
@@ -608,6 +739,10 @@ final class TmuxEngine {
     private boolean readRollout(CodexService.Conv c, Tail t) {
         boolean changed = false;
         String line;
+        if (c.live) { // events come from the live server; the rollout is only counted (fallback resumes after it)
+            while ((line = t.lines.poll()) != null) t.parser.offset++;
+            return false;
+        }
         String sid = c.sessionId;
         while ((line = t.lines.poll()) != null) {
             t.parser.offset++;
