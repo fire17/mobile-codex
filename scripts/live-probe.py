@@ -303,6 +303,32 @@ try:
         print("B after TUI turn: user=%r deltas=%r methods=%s" % (utext[:80], tdeltas[:80], sorted(set(m.get("method") for m in gotT if m.get("method")))[:14]))
         res("L6 (a turn typed in the TUI --remote streams into the chat client: its user message + live deltas)",
             typed in utext and tdeltas == "".join(DELTAS), "user=%r deltas=%r" % (utext[:60], tdeltas[:40]))
+        # L7/L8 (lock repro, Tami AC296512): while the server holds the thread, a 2nd owner -- the in-process TUI the
+        # app used to start after returning from the background (`codex resume <tid>` without --remote) -- must get
+        # Codex's "This conversation is open in another app" screen (= what LockScreen.shows detects), and the
+        # HOLDERS scan (keep identical to LockScreen.HOLDERS) must name the server as the lock's holder.
+        sh("tmux -S %s new-session -d -s dup -x 120 -y 40 \"/usr/local/bin/codex resume %s --no-daemon 2>&1; echo TUI-EXITED rc=\\$?; sleep 30\"" % (TS, tid))
+        dpane = ""
+        for _ in range(40):
+            time.sleep(0.5)
+            dpane = sh("tmux -S %s capture-pane -p -t dup 2>&1" % TS, 10)
+            low = dpane.lower()
+            if "trust" in low and "folder" in low:
+                sh("tmux -S %s send-keys -t dup Enter" % TS, 10)
+                continue
+            if "open in another app" in low or "TUI-EXITED" in dpane:
+                break
+        print("dup TUI pane tail: %r" % "\n".join(dpane.strip().splitlines()[-5:])[:400])
+        res("L7 (a 2nd in-process `codex resume` of a thread the server holds shows the lock screen)",
+            "This conversation is open in another app" in dpane)
+        HOLDERS = ("for p in /proc/[0-9]*; do q=${p#/proc/}; [ \"$q\" = \"$2\" ] && continue; "
+                   "s=$(cat $p/stat 2>/dev/null); s=${s##*) }; set -- \"$1\" \"$2\" $s; sid=$6; set -- \"$1\" \"$2\"; [ \"$sid\" = \"$2\" ] && continue; "
+                   "for f in $p/fd/*; do case \"$(readlink \"$f\" 2>/dev/null)\" in *thread-writer-locks/\"$1\".lock*) "
+                   "echo \"$q $(tr '\\000' ' ' < $p/cmdline 2>/dev/null)\"; break;; esac; done; done 2>/dev/null")
+        dpid = sh("tmux -S %s display -p -t dup '#{pane_pid}' 2>/dev/null" % TS, 10).strip()
+        holders = sh("set -- '%s' '%s'; %s" % (tid, dpid, HOLDERS), 30)
+        print("lock holders (skipping dup pane %s): %r" % (dpid, holders.strip()[:400]))
+        res("L8 (HOLDERS names the app-server as the holder of the thread's writer lock)", "app-server" in holders)
     finally:
         try:
             sh("tmux -S %s kill-server 2>/dev/null" % TS, 10)

@@ -320,11 +320,13 @@ XS=$(pr 2 "echo path=$SOCK5; ls /tmp/codex-daemon-10005/ 2>&1 | head -1; timeout
 echo "$XS"
 L1=fail; pr 5 'test -S "$(readlink -f $CODEX_HOME/app-server-control/app-server-control.sock)"' && kill -0 $APPSRV 2>/dev/null && L1=pass
 echo "L1 (codex app-server --listen unix:// binds under USERLAND proot as codex5): $L1"
-PROBE=$(timeout 150 python3 "$GITHUB_WORKSPACE/scripts/live-probe.py" "$WORK/asuser.sh" 5 $MOCK_PORT 2>&1)
+PROBE=$(timeout 210 python3 "$GITHUB_WORKSPACE/scripts/live-probe.py" "$WORK/asuser.sh" 5 $MOCK_PORT 2>&1)
 echo "$PROBE"
 L2=fail; grep -q '^L2 .*: pass' <<<"$PROBE" && L2=pass
 L3=fail; grep -q '^L3 .*: pass' <<<"$PROBE" && L3=pass
 L6=fail; grep -q '^L6 .*: pass' <<<"$PROBE" && L6=pass
+L7=fail; grep -q '^L7 .*: pass' <<<"$PROBE" && L7=pass
+L8=fail; grep -q '^L8 .*: pass' <<<"$PROBE" && L8=pass
 L5=fail; [ -n "$SOCK5" ] && grep -qiE "denied|not permitted|refused|no such|failed to connect" <<<"$XS" && ! grep -q '"jsonrpc"' <<<"$XS" && L5=pass
 echo "L5 (codex2 cannot connect to codex5's app-server socket): $L5"
 # the real TUI as a client of the same server (tmux, as codex5): it must start and not error out
@@ -346,7 +348,7 @@ pr 5 'kill -TERM "$(cat $HOME/.tmp/appsrv.pid 2>/dev/null)" 2>/dev/null; sleep 1
 kill $APPSRV 2>/dev/null
 timeout 10 tail --pid=$APPSRV -f /dev/null 2>/dev/null || kill -9 $APPSRV 2>/dev/null || true
 echo "--- app-server log tail:"; tail -15 "$OUT/app-server-live.txt" | cut -c1-220
-echo "LIVE: L1=$L1 L2=$L2 L3=$L3 L4=$L4 L5=$L5 L6=$L6"
+echo "LIVE: L1=$L1 L2=$L2 L3=$L3 L4=$L4 L5=$L5 L6=$L6 L7=$L7 L8=$L8"
 echo "::endgroup::"
 
 echo "::group::(i) CODE MODE: codex-code-mode-host installed by migrate.sh, one code-mode turn as codex6 (mock model calls exec -> tools.exec_command pwd)"
@@ -443,7 +445,7 @@ echo "codex1 reading /home/codex2: $X"
 A2=fail; echo "$X" | grep -q "secret" || { echo "$X" | grep -qiE "denied|not permitted" && A2=pass; }
 echo "A1 (fresh codex3 writes its transcript, no EPERM): $A1"
 echo "A2 (codex1 cannot read /home/codex2): $A2"
-echo "AR=$AR A0=$A0 A1=$A1 A2=$A2 U1=$U1 U2=$U2 U3=$U3 U4=$U4 T1=$T1 T2=$T2 T3=$T3 | code mode: C0=$C0 C1=$C1 C2=$C2 C3=$C3 | full: F1=$F1 F2=$F2 F3=$F3 | open: O1=$O1 O2=$O2 O3=$O3 O4=$O4 | live probe (informational): L1=$L1 L2=$L2 L3=$L3 L4=$L4 L5=$L5 L6=$L6" > "$OUT/assertions.txt"
+echo "AR=$AR A0=$A0 A1=$A1 A2=$A2 U1=$U1 U2=$U2 U3=$U3 U4=$U4 T1=$T1 T2=$T2 T3=$T3 | code mode: C0=$C0 C1=$C1 C2=$C2 C3=$C3 | full: F1=$F1 F2=$F2 F3=$F3 | open: O1=$O1 O2=$O2 O3=$O3 O4=$O4 | live probe (informational): L1=$L1 L2=$L2 L3=$L3 L4=$L4 L5=$L5 L6=$L6 L7=$L7 L8=$L8" > "$OUT/assertions.txt"
 cat "$OUT/assertions.txt"
 echo "::endgroup::"
 [ "$A0" = pass ] && [ "$A1" = pass ] && [ "$A2" = pass ] && [ "$U1" = pass ] && [ "$U2" = pass ] && [ "$U3" = pass ] && [ "$U4" = pass ] \
