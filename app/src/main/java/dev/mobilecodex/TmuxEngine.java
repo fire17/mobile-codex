@@ -71,6 +71,10 @@ final class TmuxEngine {
         String paneTail = "";       // last captured screen (diagnostics + prompt detection)
         String paneDeadStatus = "";
         boolean remote;             // the pane runs `codex resume <id> --remote unix://` (a client of the live server)
+        boolean locked;             // Codex shows "This conversation is open in another app" (LockScreen): sends wait
+        int lockAttempts;           // recovery steps taken for the current lock
+        long lockAt;                // when the last step was taken
+        boolean lockGaveUp;         // the give-up note was shown for this lock
     }
 
     private final Map<String, Tail> tails = new java.util.concurrent.ConcurrentHashMap<>();
@@ -303,7 +307,7 @@ final class TmuxEngine {
             if (c.nextEffort != null) c.effort = c.nextEffort;
             t.pendingSends.add(text);
             launch(c, c.sessionId, c.nextModel, c.nextEffort);
-        } else if (!t.ready) {
+        } else if (!t.ready || t.locked) { // never paste into the lock screen: the text would be lost
             t.pendingSends.add(text);
         } else {
             paste(c, text);
@@ -413,7 +417,7 @@ final class TmuxEngine {
     /** Types a Codex slash command (e.g. "/compact") into the TUI. */
     void typeCommand(CodexService.Conv c, String cmd) {
         Tail t = tail(c.id);
-        if (!t.ready) { t.pendingSends.add(cmd); return; }
+        if (!t.ready || t.locked) { t.pendingSends.add(cmd); return; }
         new Thread(() -> capture(TMUX + " send-keys -t " + sessionName(c.id) + " -l " + Linux.quote(cmd)
                 + " && sleep 0.3 && " + TMUX + " send-keys -t " + sessionName(c.id) + " Enter")).start();
     }
@@ -567,6 +571,8 @@ final class TmuxEngine {
                 listChanged = true;
                 continue;
             }
+            if (lockGuard(c, t, now)) { svc.changedConv(id); listChanged = true; }
+            if (t.locked) { if (readRollout(c, t)) svc.changedConv(id); continue; }
             if (autoAnswer(c, t, t.paneTail)) { svc.changedConv(id); continue; }
             if (t.stopAt != 0 && !"running".equals(c.state)) { /* turn ended or never ran */ }
             if (!t.ready) {
@@ -593,6 +599,110 @@ final class TmuxEngine {
         }
         for (String g : gone) { svc.convs.remove(g); stopTail(tails.remove(g)); listChanged = true; }
         if (listChanged) { svc.refreshForeground(); svc.changedAll(); }
+    }
+
+    /**
+     * Safety net for Codex's "🔒 This conversation is open in another app — press R" screen (see {@link LockScreen}):
+     * another codex process holds the thread's writer flock, so the TUI is read-only and pasted text is lost. Sends
+     * are held; the conflicting holder is released (literal PIDs only) and `r` is sent; an in-process TUI first rejoins
+     * the live server instead. Never `f` (fork = a new conversation). Every step is visible in the chat + a toast.
+     * Returns true when the conversation changed.
+     */
+    private boolean lockGuard(CodexService.Conv c, Tail t, long now) {
+        boolean locked = LockScreen.shows(t.paneTail);
+        if (!locked) {
+            if (!t.locked) return false;
+            t.locked = false;
+            t.lockAttempts = 0;
+            t.lockGaveUp = false;
+            c.info("info", "Codex is unlocked again; your messages go through.");
+            toast("Codex unlocked");
+            if (t.ready && !t.pendingSends.isEmpty()) {
+                List<String> q = new ArrayList<>(t.pendingSends);
+                t.pendingSends.clear();
+                for (String s : q) paste(c, s);
+            }
+            return true;
+        }
+        boolean changed = false;
+        if (!t.locked) {
+            t.locked = true;
+            t.lockAttempts = 0;
+            t.lockAt = 0;
+            t.lockGaveUp = false;
+            c.info("info", "Codex says this conversation is open in another app. Taking it back…");
+            toast("Conversation locked by another Codex — recovering");
+            changed = true;
+        }
+        boolean liveOk = svc.liveAllowed(c) && c.sessionId != null;
+        int d = LockScreen.decide(true, t.remote, liveOk, t.lockAttempts, now - t.lockAt);
+        if (d == LockScreen.NONE || d == LockScreen.WAIT) return changed;
+        if (d == LockScreen.GIVE_UP) {
+            if (t.lockGaveUp) return changed;
+            t.lockGaveUp = true;
+            c.state = "error";
+            c.lastError = "Locked by another Codex";
+            c.info("error", "Codex still says this conversation is open in another app after " + LockScreen.MAX_ATTEMPTS
+                    + " tries. Your unsent messages are kept. Close other Codex windows on this account, then long-press the "
+                    + "title for the terminal and press r.");
+            toast("Codex is still locked — see the chat");
+            svc.refreshForeground();
+            return true;
+        }
+        t.lockAttempts++;
+        t.lockAt = now;
+        if (d == LockScreen.RELAUNCH_REMOTE) {
+            c.info("info", "Rejoining the live Codex server that holds this conversation…");
+            goLiveOnResume(c);
+            return true;
+        }
+        // RETRY: release whatever else holds the thread's writer lock, then press r (Codex re-resumes the thread)
+        String tid = c.sessionId;
+        // spare the account's app-server only while rejoining it is still the plan (first retry of an in-process pane);
+        // after that it is an unreachable second owner and is released too
+        boolean includeServers = t.remote || t.lockAttempts > 2;
+        String name = sessionName(c.id);
+        new Thread(() -> {
+            String released = "";
+            if (tid != null) {
+                String panePid = capture(TMUX + " display -p -t " + name + " '#{pane_pid}' 2>/dev/null").trim();
+                String holders = capture("set -- " + Linux.quote(tid) + " " + Linux.quote(panePid) + "; " + LockScreen.HOLDERS);
+                List<String> kill = LockScreen.toRelease(holders, includeServers);
+                if (!kill.isEmpty()) {
+                    // a duplicate chat of the same thread in this app would restart its TUI and re-take the lock: close it
+                    main.post(() -> closeDuplicates(c));
+                    capture(LockScreen.releaseScript(kill));
+                    released = String.join(", ", kill);
+                }
+            }
+            capture(TMUX + " send-keys -t " + name + " " + LockScreen.RETRY_KEY);
+            String r2 = released;
+            main.post(() -> {
+                c.info("info", (r2.isEmpty() ? "" : "Released the other Codex holding it (pid " + r2 + "). ") + "Pressed r to retry.");
+                svc.changedConv(c.id);
+            });
+        }, "tmux-unlock").start();
+        return true;
+    }
+
+    /** Closes every OTHER conversation of this engine bound to the same thread (one owner per thread). */
+    void closeDuplicates(CodexService.Conv keep) {
+        if (keep.sessionId == null) return;
+        for (CodexService.Conv o : new ArrayList<>(svc.convs.values())) {
+            if (o == keep || !mine(o) || !keep.sessionId.equals(o.sessionId)) continue;
+            // not close(): that unsubscribes the thread id, which the kept conversation still uses
+            LiveLink link = svc.liveFor(o);
+            if (link != null && link.threads.get(o.sessionId) == o) link.threads.put(o.sessionId, keep);
+            svc.convs.remove(o.id);
+            stopTail(tails.remove(o.id));
+            String nm = sessionName(o.id);
+            new Thread(() -> capture(TMUX + " kill-session -t " + nm + " 2>/dev/null")).start();
+        }
+        svc.changedAll();
+    }
+
+    private void toast(String s) {
+        main.post(() -> { try { android.widget.Toast.makeText(svc, s, android.widget.Toast.LENGTH_SHORT).show(); } catch (Exception ignored) {} });
     }
 
     /**
