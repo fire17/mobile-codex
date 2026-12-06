@@ -415,7 +415,8 @@ echo "O1 (xdg-open ./x.html as codex1: exit 0 + 'opened in Mobile Codex: <abs pa
 echo "O2 (codex1's outbox holds a .req with the absolute path, read host-side as the app does): $O2 [$REQ]"
 OS=$(pr 1 'cd $HOME/work; sensible-browser "file:///home/codex1/work/x.html" && x-www-browser https://example.com/ && www-browser sub/../x.html && "$HOME/../../usr/local/bin/xdg-open" http://0.0.0.0:8000/; stat -c "%a %u" $HOME/.mc-open' </dev/null 2>&1)
 echo "$OS"
-O3=fail; [ "$(cat "$ROOT"/home/codex1/.mc-open/*.req 2>/dev/null | wc -l)" -ge 5 ] && grep -q "^https://example.com/$" "$ROOT"/home/codex1/.mc-open/*.req \
+NREQ=$(cat "$ROOT"/home/codex1/.mc-open/*.req 2>/dev/null | wc -l); echo "requests in codex1's outbox: $NREQ (expect 5)"; ls "$ROOT"/home/codex1/.mc-open/
+O3=fail; [ "$NREQ" -ge 5 ] && grep -q "^https://example.com/$" "$ROOT"/home/codex1/.mc-open/*.req \
   && grep -qx "700 10001" <<<"$OS" && O3=pass
 echo "O3 (sensible-browser/x-www-browser/www-browser + file:// + URL pass-through; outbox 0700 owned by codex1): $O3"
 OW=$(pr 2 'echo /home/codex2/secret > /home/codex1/.mc-open/evil.req 2>&1; echo "w=$?"; ls /home/codex1/.mc-open 2>&1; echo "l=$?"' </dev/null 2>&1)
