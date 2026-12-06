@@ -272,7 +272,9 @@ final class Profile {
                     + "b=${f##*/}; [ \"$b\" = auth.json ] && continue; [ -e \"$H/.codex/$b\" ] || mv \"$f\" \"$H/.codex/$b\" 2>&1; done; fi; " : "")
                     + "chown -R $ID:$ID $H 2>&1; chmod 700 $H $H/.codex 2>&1; "
                     + "find $H/.codex $H/.tmp -type d ! -name '" + META + "*' -exec chmod 700 {} + 2>&1; "
-                    + "find $H/.codex -type f ! -name '" + META + "*' -exec chmod 600 {} + 2>&1; echo MC_ROOT_OK"));
+                    // never strip execute bits (Full runs binaries from CODEX_HOME/packages)
+                    + "find $H/.codex -type f ! -name '" + META + "*' -exec chmod u+rw,go-rwx {} + 2>&1; "
+                    + "[ -d $H/.codex/packages ] && find $H/.codex/packages -type f ! -name '" + META + "*' -exec chmod 700 {} + 2>&1; echo MC_ROOT_OK"));
             String userOut = capture(Linux.shAs(c, p, "H=\"${CODEX_HOME:-$HOME/.codex}\"; "
                     + "mkdir -p \"$H/sessions\" \"$H/tmp\" \"$H/log\" 2>&1 && touch \"$H/sessions/.mc-probe\" 2>&1 "
                     + "&& rm -f \"$H/sessions/.mc-probe\" && echo MC_USER_OK"));

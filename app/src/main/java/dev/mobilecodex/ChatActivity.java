@@ -215,6 +215,9 @@ public class ChatActivity extends Activity implements CodexService.Listener {
         root.addView(chips);
 
         scroll = new ScrollView(this);
+        // messages never take focus (streaming updates must not pull it from the input); copy = long-press
+        scroll.setFocusable(false);
+        scroll.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
         messages = new LinearLayout(this);
         messages.setOrientation(LinearLayout.VERTICAL);
         messages.setPadding(dp(12), dp(4), dp(12), dp(8));
@@ -312,7 +315,8 @@ public class ChatActivity extends Activity implements CodexService.Listener {
         renderApprovals(c);
         statusLine.setText(statusText(c));
         if (running && !tickerOn) { tickerOn = true; ui.postDelayed(ticker, 1000); }
-        if (atBottom) scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+        // never fullScroll(): it moves focus to the last focusable child and steals the keyboard from the input
+        if (atBottom) scroll.post(() -> scroll.scrollTo(0, Math.max(0, messages.getBottom() - scroll.getHeight())));
     }
 
     private String statusText(CodexService.Conv c) {
@@ -366,7 +370,12 @@ public class ChatActivity extends Activity implements CodexService.Listener {
         box.setLayoutParams(lp);
         boolean mine = "userMessage".equals(it.type);
         TextView t = Ui.text(this, "", 15, Ui.FG);
-        t.setTextIsSelectable(true);
+        t.setOnLongClickListener(v -> {   // copy (text selection would need focus, which belongs to the input)
+            android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("codex", it.text.toString()));
+            toast("Copied");
+            return true;
+        });
         if ("info".equals(it.type)) { t.setTextColor(Ui.DIM); t.setTextSize(13); }
         if (isChat(it.type)) {
             t.setBackground(Ui.round(mine ? Ui.ME : Ui.CARD, dp(18)));

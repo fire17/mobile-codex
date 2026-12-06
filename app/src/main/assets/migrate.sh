@@ -9,7 +9,7 @@
 #   migrate.sh adopt-root          move the pre-accounts /root login into codex1  -> MC_OK uid:gid
 #   migrate.sh repair <N>          ownership repair of /home/codex<N>, as root     -> MC_ROOT_OK
 #   migrate.sh host                install/verify codex-code-mode-host next to codex -> MC_HOST_OK
-LATEST=8
+LATEST=9
 cmd="$1"; [ $# -gt 0 ] && shift
 
 ensure_user() {
@@ -70,8 +70,18 @@ repair() {
   chown -R $ID:$ID $H
   chmod 700 $H $H/.codex
   find $H/.codex $H/.tmp -type d ! -name '.proot-meta-file.*' -exec chmod 700 {} +
-  find $H/.codex -type f ! -name '.proot-meta-file.*' -exec chmod 600 {} +
+  # private, but never strip an execute bit: Full keeps runnable binaries in CODEX_HOME
+  # (packages/app-server-daemon/current/bin/codex, spawned as the detached app-server)
+  find $H/.codex -type f ! -name '.proot-meta-file.*' -exec chmod u+rw,go-rwx {} +
+  exec_packages
   echo MC_ROOT_OK
+}
+
+# Everything under CODEX_HOME/packages (Codex's own installed packages: bin/, codex-path/, codex-resources/) is 0700:
+# runnable by its account only. Heals homes where an older repair set them 0600 (Full: "Permission denied").
+exec_packages() {
+  [ -d $H/.codex/packages ] || return 0
+  find $H/.codex/packages -type f ! -name '.proot-meta-file.*' -exec chmod 700 {} +
 }
 
 # Code mode: newer models run every tool call through `codex-code-mode-host`, which codex looks up next to its own
@@ -174,6 +184,10 @@ root)
      # every later launch through `migrate.sh host` (Migrations.java) while it is missing
      install_host || echo "code-mode host not installed yet (will retry)"
      for N in "$@"; do ensure_user "$N" >/dev/null 2>&1; repair "$N" >/dev/null 2>&1; done
+     echo MC_STEP_OK ;;
+  9) # Full: restore the execute bit an older repair stripped from CODEX_HOME/packages of EVERY account home
+     for d in /home/codex*; do [ -d "$d" ] || continue; N=${d#/home/codex}; case "$N" in ''|*[!0-9]*) continue ;; esac
+       H=$d; exec_packages; done
      echo MC_STEP_OK ;;
   5|7) # account steps run as each user; make sure the users exist and own their homes first
      for N in "$@"; do ensure_user "$N" >/dev/null 2>&1; repair "$N" >/dev/null 2>&1; done

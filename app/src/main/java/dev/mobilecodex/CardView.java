@@ -107,7 +107,6 @@ final class CardView extends LinearLayout {
 
         body = Ui.text(c, "", 11, BODY);
         body.setTypeface(Typeface.MONOSPACE);
-        body.setTextIsSelectable(true);
         body.setPadding(0, dp(6), 0, dp(2));
         body.setLineSpacing(0, 1.08f);
         bodyBox.addView(body, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -121,7 +120,7 @@ final class CardView extends LinearLayout {
             return true;
         };
         setOnLongClickListener(copy);
-        body.setOnLongClickListener(null); // selection inside the body stays available
+        body.setOnLongClickListener(copy);
     }
 
     /** Updates the card from its item; cheap when nothing changed. */

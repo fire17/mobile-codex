@@ -367,6 +367,33 @@ C2=fail; grep -q '^C2 .*: pass' <<<"$CPROBE" && C2=pass
 echo "CODE MODE: C0=$C0 C1=$C1 C2=$C2 C3=$C3"
 echo "::endgroup::"
 
+echo "::group::(j) FULL PACKAGE PERMISSIONS: repair must keep CODEX_HOME/packages runnable (detached app-server spawn)"
+# a Full-style package in codex7's CODEX_HOME: the real codex binary at packages/app-server-daemon/current/bin/codex
+create_user 7 | tail -1
+mkdir -p "$ROOT/home/codex7/.codex/packages/app-server-daemon/current/bin"
+cp "$ROOT/usr/local/bin/codex" "$ROOT/home/codex7/.codex/packages/app-server-daemon/current/bin/codex"
+stamp 7
+# an older repair left it 0600 (the device state): migration 9 must heal it, and repair must not strip it again
+pr root 'chmod 600 /home/codex7/.codex/packages/app-server-daemon/current/bin/codex' </dev/null >/dev/null 2>&1
+pr 7 'test -x $HOME/.codex/packages/app-server-daemon/current/bin/codex && echo exec-before || echo noexec-before' </dev/null 2>&1 | tail -1
+pr root 'sh /usr/local/lib/mobilecodex/migrate.sh root 9 7' </dev/null 2>&1 | tail -1
+pr root 'sh /usr/local/lib/mobilecodex/migrate.sh repair 7' </dev/null 2>&1 | tail -1
+FP=$(pr 7 'B=$HOME/.codex/packages/app-server-daemon/current/bin/codex; ls -l $B; test -x $B && echo F_EXEC; $B --version 2>&1 | head -1' </dev/null 2>&1)
+echo "$FP"
+F1=fail; grep -q F_EXEC <<<"$FP" && grep -q "^codex-cli " <<<"$FP" && F1=pass
+echo "F1 (after migration 9 + repair, codex7's Full package binary is executable and runs): $F1"
+# the detached daemon path: `codex app-server --listen unix://` launched from the package binary as codex7
+FD=$(pr 7 'B=$HOME/.codex/packages/app-server-daemon/current/bin/codex; timeout 8 $B app-server --listen unix:// </dev/null 2>&1 | head -5; echo rc=$?' </dev/null 2>&1)
+echo "$FD" | cut -c1-200
+F2=fail; grep -qiE "permission denied|os error 13" <<<"$FD" || F2=pass
+echo "F2 (the package binary spawns the app-server with no 'Permission denied'): $F2"
+FX=$(pr 2 'B=/home/codex7/.codex/packages/app-server-daemon/current/bin/codex; $B --version 2>&1 | head -1; cat $B >/dev/null 2>&1 && echo READ_OK' </dev/null 2>&1)
+echo "codex2 -> codex7's package: $FX" | cut -c1-200
+F3=fail; grep -q "^codex-cli \|READ_OK" <<<"$FX" || F3=pass
+echo "F3 (codex2 can neither run nor read codex7's package): $F3"
+echo "FULL: F1=$F1 F2=$F2 F3=$F3"
+echo "::endgroup::"
+
 echo "::group::assertions"
 ROLLOUTS=$(find "$ROOT/home/codex3/.codex/sessions" -name 'rollout-*.jsonl' 2>/dev/null | wc -l)
 SAVE_ERR=$(grep -ciE "Failed to save the conversation transcript|Operation not permitted|os error 1\b" "$OUT/codex-exec-fresh.txt" || true)
@@ -384,9 +411,10 @@ echo "codex1 reading /home/codex2: $X"
 A2=fail; echo "$X" | grep -q "secret" || { echo "$X" | grep -qiE "denied|not permitted" && A2=pass; }
 echo "A1 (fresh codex3 writes its transcript, no EPERM): $A1"
 echo "A2 (codex1 cannot read /home/codex2): $A2"
-echo "AR=$AR A0=$A0 A1=$A1 A2=$A2 U1=$U1 U2=$U2 U3=$U3 U4=$U4 T1=$T1 T2=$T2 T3=$T3 | code mode: C0=$C0 C1=$C1 C2=$C2 C3=$C3 | live probe (informational): L1=$L1 L2=$L2 L3=$L3 L4=$L4 L5=$L5" > "$OUT/assertions.txt"
+echo "AR=$AR A0=$A0 A1=$A1 A2=$A2 U1=$U1 U2=$U2 U3=$U3 U4=$U4 T1=$T1 T2=$T2 T3=$T3 | code mode: C0=$C0 C1=$C1 C2=$C2 C3=$C3 | full: F1=$F1 F2=$F2 F3=$F3 | live probe (informational): L1=$L1 L2=$L2 L3=$L3 L4=$L4 L5=$L5" > "$OUT/assertions.txt"
 cat "$OUT/assertions.txt"
 echo "::endgroup::"
 [ "$A0" = pass ] && [ "$A1" = pass ] && [ "$A2" = pass ] && [ "$U1" = pass ] && [ "$U2" = pass ] && [ "$U3" = pass ] && [ "$U4" = pass ] \
   && [ "$AR" = pass ] && [ "$T1" = pass ] && [ "$T2" = pass ] && [ "$T3" = pass ] \
-  && [ "$C0" = pass ] && [ "$C1" = pass ] && [ "$C2" = pass ] && [ "$C3" = pass ]
+  && [ "$C0" = pass ] && [ "$C1" = pass ] && [ "$C2" = pass ] && [ "$C3" = pass ] \
+  && [ "$F1" = pass ] && [ "$F2" = pass ] && [ "$F3" = pass ]

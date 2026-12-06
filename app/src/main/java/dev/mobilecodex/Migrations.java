@@ -19,7 +19,7 @@ import java.util.List;
  */
 final class Migrations {
     /** Must equal LATEST in assets/migrate.sh. */
-    static final int ROOTFS_SCHEMA = 8;
+    static final int ROOTFS_SCHEMA = 9;
 
     static final String[] DESCRIPTIONS = {
             "",
@@ -31,6 +31,7 @@ final class Migrations {
             "account users and ownership",
             "account folders",
             "code mode host",
+            "Full package permissions",
     };
     /** Steps that also run as each account's own user (after the root part). */
     private static boolean perAccount(int n) { return n == 5 || n == 7 || n == 8; }
