@@ -1,0 +1,25 @@
+name: apiplan-smoke
+# Candidate-specific source-only validation. Never publishes an APK or changes stable channels.
+on:
+  workflow_dispatch:
+  push:
+    branches: [mobile-codex-api-plan]
+    paths:
+      - vendor/apiplan/**
+      - scripts/apiplan-phone-fixture.py
+      - scripts/apiplan-proot-check.sh
+      - scripts/bun-smoke.sh
+      - .github/workflows/apiplan-smoke.yml
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exact APIPlan candidate in musl proot as two synthetic accounts
+        run: |
+          APIPLAN_TAR="$PWD/vendor/apiplan/source.tar" OUT="$PWD/apiplan-out" bash scripts/bun-smoke.sh

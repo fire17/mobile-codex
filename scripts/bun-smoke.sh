@@ -3,8 +3,9 @@
 # (uid 10001, HOME=/home/codex1, umask 077). No APIPlan code, no real login: auth.json is a synthetic fixture.
 # Checks: B1 bun --version · B2 os.homedir() == $HOME · B3 Bun.serve on port 0 + fetch · B4 bun:sqlite in HOME
 # B5 unix-socket server in HOME (APIPlan's daemon style) · B6 Bun.spawn · B7 fixture auth.json sha256+mtime unchanged
-set -o pipefail
-OUT="${OUT:-$PWD/bun-out}"; mkdir -p "$OUT"; WORK="$(mktemp -d)"; cd "$WORK"
+set -euo pipefail
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+OUT="${OUT:-$PWD/bun-out}"; mkdir -p "$OUT"; OUT="$(cd "$OUT" && pwd)"; WORK="$(mktemp -d)"; cd "$WORK"
 PROOT_VERSION=5.1.107.104
 PROOT_SHA256=7d4886c519b743afcdb30a0b796038c7bf58ecd3447e9edb517062ba3ca15de8
 ROOTFS_URL=https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.0-aarch64.tar.gz
@@ -24,7 +25,7 @@ ROOT="$WORK/rootfs"; mkdir -p "$ROOT"; tar xzf rootfs.tgz -C "$ROOT" 2>/dev/null
 printf 'nameserver 1.1.1.1\n' > "$ROOT/etc/resolv.conf"; printf '127.0.0.1 localhost\n' > "$ROOT/etc/hosts"
 mkdir -p "$ROOT/tmp" "$ROOT/usr/local/bin" && chmod 1777 "$ROOT/tmp"
 # Bun is installed EXACTLY as the phone does it: the app's own migrate.sh `bun` step, as root in the guest
-mkdir -p "$ROOT/usr/local/lib/mobilecodex"; cp "$GITHUB_WORKSPACE/app/src/main/assets/migrate.sh" "$ROOT/usr/local/lib/mobilecodex/migrate.sh"
+mkdir -p "$ROOT/usr/local/lib/mobilecodex"; cp "$REPO_ROOT/app/src/main/assets/migrate.sh" "$ROOT/usr/local/lib/mobilecodex/migrate.sh"
 
 pr() { local who="$1"; shift; local args=("$PROOT" --kill-on-exit --link2symlink) env=()
   if [ "$who" = root ]; then args+=(-0); env=(HOME=/root); else local id=$((10000+who)) h=/home/codex$who
@@ -37,7 +38,7 @@ pr() { local who="$1"; shift; local args=("$PROOT" --kill-on-exit --link2symlink
 M1=$(pr root 'sh /usr/local/lib/mobilecodex/migrate.sh bun' 2>&1 | tail -3); echo "$M1"
 echo "$M1" | grep -q MC_BUN_OK && echo "B0 PASS migrate.sh bun installed bun + libstdc++/libgcc" || { echo "B0 FAIL migrate.sh bun: $M1"; exit 1; }
 M2=$(pr root 'sh /usr/local/lib/mobilecodex/migrate.sh bun' 2>&1 | tail -2)
-echo "$M2" | grep -q 'bun present' && echo "B0b PASS migrate.sh bun is idempotent (second run: present)" || echo "B0b FAIL second run: $M2"
+echo "$M2" | grep -q 'bun present' && echo "B0b PASS migrate.sh bun is idempotent (second run: present)" || { echo "B0b FAIL second run: $M2"; exit 1; }
 pr root 'U=codex1; H=/home/codex1; addgroup -g 10001 $U; adduser -D -h $H -s /bin/sh -u 10001 -G $U $U; mkdir -p $H/.codex $H/.tmp; chown -R 10001:10001 $H; chmod 700 $H; echo user-ok'
 printf '755\n0\n0\n' > "$ROOT/.proot-meta-file.home"; printf '700\n10001\n10001\n' > "$ROOT/home/.proot-meta-file.codex1"
 for d in .codex .tmp; do printf '700\n10001\n10001\n' > "$ROOT/home/codex1/.proot-meta-file.$d"; done
@@ -65,4 +66,10 @@ pr 1 'bun /tmp/smoke.ts' 2>&1 | tee -a "$OUT/result.txt"
 AFTER=$(sha256sum "$ROOT/home/codex1/.codex/auth.json" | cut -d' ' -f1)$(stat -c %Y "$ROOT/home/codex1/.codex/auth.json")
 [ "$BEFORE" = "$AFTER" ] && echo "B7 PASS fixture auth.json unchanged" | tee -a "$OUT/result.txt" || echo "B7 FAIL fixture auth.json changed" | tee -a "$OUT/result.txt"
 echo "--- summary"; cat "$OUT/result.txt"
-! grep -q FAIL "$OUT/result.txt" && grep -q '^B1 bun --version: [0-9]' "$OUT/result.txt"
+if grep -q FAIL "$OUT/result.txt"; then echo "generic Bun checks failed"; exit 1; fi
+grep -q '^B1 bun --version: [0-9]' "$OUT/result.txt"
+for check in B2 B3 B4 B5 B6 B7; do grep -q "^$check PASS" "$OUT/result.txt"; done
+# Optional bounded exact-artifact validation; generic Bun runs do not contain or invoke APIPlan.
+if [ -n "${APIPLAN_TAR:-}" ]; then
+  source "$REPO_ROOT/scripts/apiplan-proot-check.sh"
+fi
