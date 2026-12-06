@@ -197,6 +197,16 @@ public class ChatActivity extends Activity implements CodexService.Listener {
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tlp.leftMargin = dp(6);
         top.addView(terminalBtn, tlp);
+        // everything this account opened in the app (pages, files, links), one tap to reopen
+        TextView historyBtn = Ui.text(this, "🕘", 20, Ui.FG);
+        historyBtn.setContentDescription("Opened history");
+        historyBtn.setPadding(dp(10), 0, dp(4), 0);
+        historyBtn.setOnClickListener(v -> {
+            CodexService.Conv cv = conv();
+            Profile p = cv == null || cv.profileN == 0 ? Linux.current : Profile.find(this, cv.profileN);
+            HistoryActivity.show(this, p == null ? 0 : p.n);
+        });
+        top.addView(historyBtn);
         expandBtn = Ui.text(this, "⊕", 24, Ui.FG);
         expandBtn.setPadding(dp(10), 0, dp(6), 0);
         expandBtn.setOnClickListener(v -> toggleExpanded());

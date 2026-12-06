@@ -28,22 +28,25 @@ import java.io.File;
  * No file:// access at all.
  */
 public class BrowserActivity extends Activity {
-    private static final String EXTRA_URL = "url", EXTRA_N = "n", EXTRA_REL = "rel";
+    private static final String EXTRA_URL = "url", EXTRA_N = "n", EXTRA_REL = "rel", EXTRA_KEY = "histKey";
 
-    static void openUrl(Context c, String url) {
-        c.startActivity(new Intent(c, BrowserActivity.class).putExtra(EXTRA_URL, url)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+    /** n = account the URL was opened for (0 = none), key = its OpenHistory entry (null = not recorded). */
+    static void openUrl(Context c, String url, int n, String key) {
+        c.startActivity(new Intent(c, BrowserActivity.class).putExtra(EXTRA_URL, url).putExtra(EXTRA_N, n)
+                .putExtra(EXTRA_KEY, key).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
     }
 
     /** rel = path inside account n's home (already confined by Opener). */
-    static void openFile(Context c, int n, String rel) {
+    static void openFile(Context c, int n, String rel, String key) {
         c.startActivity(new Intent(c, BrowserActivity.class).putExtra(EXTRA_N, n).putExtra(EXTRA_REL, rel)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                .putExtra(EXTRA_KEY, key).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
     }
 
     private WebView web;
     private TextView title;
     private HomeServer server;
+    private int account;
+    private String histKey, startUrl;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -66,6 +69,9 @@ public class BrowserActivity extends Activity {
             }
         }
         if (url == null) { finish(); return; }
+        account = n;
+        histKey = getIntent().getStringExtra(EXTRA_KEY);
+        startUrl = url;
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -85,6 +91,7 @@ public class BrowserActivity extends Activity {
         title.setEllipsize(TextUtils.TruncateAt.END);
         title.setPadding(Ui.dp(this, 6), 0, Ui.dp(this, 6), 0);
         bar.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        if (account > 0) bar.addView(barButton("🕘", v -> HistoryActivity.show(this, account)));
         bar.addView(barButton(getIntent().getStringExtra(EXTRA_URL) == null ? "Open with" : "Chrome", v -> openExternal()));
         bar.addView(barButton("✕", v -> finish()));
         root.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 44)));
@@ -146,6 +153,14 @@ public class BrowserActivity extends Activity {
             }
         }
         title.setText(t);
+        // the first page's real <title> becomes its history title (not links followed inside the page)
+        String real = v.getTitle();
+        String u = v.getUrl();
+        if (histKey != null && account > 0 && real != null && !real.isEmpty() && !real.startsWith("http") && u != null && u.equals(startUrl)) {
+            String k = histKey;
+            int n = account;
+            new Thread(() -> Opener.history(getApplicationContext()).retitle(n, k, real)).start();
+        }
     }
 
     /** The home file behind a URL of this activity's HomeServer (confined like every request), else null. */

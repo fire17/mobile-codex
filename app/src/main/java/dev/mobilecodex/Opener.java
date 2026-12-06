@@ -32,7 +32,13 @@ final class Opener {
         if (t.isEmpty()) return;
         String low = t.toLowerCase(Locale.ROOT);
         if (low.startsWith("sandbox:")) { Ui.toast(c, "That link points into Codex's sandbox, not a real file or page"); return; }
-        if (OpenPath.isWeb(t)) { BrowserActivity.openUrl(c, OpenPath.webUrl(t)); return; }
+        if (OpenPath.isWeb(t)) {
+            String url = OpenPath.webUrl(t);
+            String key = p == null ? null : OpenHistory.webKey(url);
+            if (key != null) history(c).record(p.n, key, OpenHistory.hostOf(url), "url", System.currentTimeMillis());
+            BrowserActivity.openUrl(c, url, p == null ? 0 : p.n, key);
+            return;
+        }
         if (OpenPath.hasOtherScheme(t)) {
             if (low.startsWith("javascript:") || low.startsWith("data:") || low.startsWith("intent:") || low.startsWith("content:")) {
                 Ui.toast(c, "Not opened: " + clip(t));
@@ -56,8 +62,17 @@ final class Opener {
         for (String seg : rel.split("/")) {
             if (seg.startsWith(".")) { Ui.toast(c, "Hidden files and folders are not opened: " + clip(gp)); return; }
         }
+        // history: keyed on the canonical (symlink/.. resolved) guest path, so ./x, /home/codexN/work/x, file://... are one entry
+        String key = OpenHistory.guestKey(home, p.home(), f);
+        String name = f.getPath().equals(home.getPath()) ? "~" : f.getName();
+        history(c).record(p.n, key, name, OpenHistory.kindOf(f.getName(), f.isDirectory()), System.currentTimeMillis());
         if (f.isFile() && !OpenPath.inBrowser(f.getName())) { OpenProvider.view(c, f, null); return; } // PDF, zip, docx, apk...
-        BrowserActivity.openFile(c, p.n, rel);
+        BrowserActivity.openFile(c, p.n, rel, key);
+    }
+
+    /** Per-account open history in app-private storage (files/open-history/<n>.tsv). */
+    static OpenHistory history(Context c) {
+        return new OpenHistory(new File(c.getApplicationContext().getFilesDir(), "open-history"));
     }
 
     private static String clip(String s) { return s == null ? "" : s.length() > 120 ? s.substring(0, 117) + "…" : s; }
