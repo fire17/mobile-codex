@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Sourced ONLY by bun-smoke.sh after the generic runtime checks, inside disposable CI.
 # APIPlan candidate-specific validation; never a final APK release or a real-account test.
-APIPLAN_TREE=30c1157a3c32c4a05bdda319f24b7af899c1bf9d
-APIPLAN_SHA=99b4e569e88731131be6d08c8741112a8e700896f190f43d96aeec9fb6e32ed7
+APIPLAN_TREE=4ba734f3e56c90a98fbe7f1cf07fcdefcb48f744
+APIPLAN_SHA=20988ca69403d0135e532ce25781e1a62b86720c1a25b57dadec1fd9beef78c4
 printf '%s  %s\n' "$APIPLAN_SHA" "$APIPLAN_TAR" | sha256sum -c -
 echo "AP_SOURCE tree=$APIPLAN_TREE sha256=$APIPLAN_SHA"
 # Verify all member paths/types before extracting the exact source-only tree into a NEW directory.
