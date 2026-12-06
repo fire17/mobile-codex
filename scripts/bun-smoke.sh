@@ -33,7 +33,7 @@ pr() { local who="$1"; shift; local args=("$PROOT" --kill-on-exit --link2symlink
     args+=(-i "$id:$id"); env=(HOME=$h USER=codex$who CODEX_HOME=$h/.codex TMPDIR=$h/.tmp); fi
   args+=(-L --sysvipc -r "$ROOT" -b /dev -b /proc -b /sys -b /proc/self/fd:/dev/fd -b "$ROOT/tmp:/dev/shm"
     -w "$( [ "$who" = root ] && echo /root || echo /home/codex$who )" /usr/bin/env -i "${env[@]}" TERM=dumb LANG=C.UTF-8
-    PATH=/usr/local/bin:/usr/bin:/bin)
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin)
   if [ "$who" = root ]; then args+=(/bin/sh -c "$*"); else args+=(/bin/sh -c "umask 077; $*"); fi; "${args[@]}"; }
 
 # bun (musl) links libstdc++/libgcc: the app's rootfs installs them the same way (apk, as root)
