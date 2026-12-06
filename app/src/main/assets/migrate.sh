@@ -102,7 +102,7 @@ install_host() {
     echo "code-mode host download failed"
   fi
   rm -f "$d/h.tgz" "$d/codex-code-mode-host-aarch64-unknown-linux-musl"; rmdir "$d" 2>/dev/null
-  [ $ok = 1 ] && chmod 755 $HOST && echo "host installed ($cur)"
+  [ $ok = 1 ] && chown 0:0 $HOST 2>/dev/null; [ $ok = 1 ] && chmod 755 $HOST && echo "host installed ($cur)"
   [ $ok = 1 ]
 }
 

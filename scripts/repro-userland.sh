@@ -355,7 +355,7 @@ stamp 6
 pr 6 'chmod 600 $HOME/.codex/config.toml; sh /usr/local/lib/mobilecodex/migrate.sh user 8; grep -c "code_mode_host" $HOME/.codex/config.toml || true' </dev/null 2>&1 | tail -2
 HOSTRUN=$(pr 6 'ls -l /usr/local/bin/codex-code-mode-host 2>&1; timeout 10 /usr/local/bin/codex-code-mode-host --help 2>&1 | head -3' </dev/null 2>&1)
 echo "$HOSTRUN"
-C0=fail; grep -q -- "--listen" <<<"$HOSTRUN" && C0=pass
+C0=fail; grep -q "Usage: codex-code-mode-host" <<<"$HOSTRUN" && C0=pass
 echo "C0 (codex-code-mode-host installed next to codex, runs as codex6): $C0"
 CFLAG=$(pr 6 'grep -c "^code_mode_host *= *false" $HOME/.codex/config.toml || true' </dev/null 2>/dev/null | tail -1)
 C3=fail; [ "${CFLAG:-1}" = 0 ] && C3=pass
