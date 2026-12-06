@@ -367,8 +367,10 @@ public class ChatActivity extends Activity implements CodexService.Listener {
         lp.topMargin = dp(6);
         box.setLayoutParams(lp);
         boolean mine = "userMessage".equals(it.type);
-        TextView t = Ui.text(this, "", 15, Ui.FG);
-        t.setOnLongClickListener(v -> {   // copy (text selection would need focus, which belongs to the input)
+        // assistant bubbles render markdown (MdView: never focusable, links tap through Opener); user/info stay plain
+        TextView t = "agentMessage".equals(it.type) ? null : Ui.text(this, "", 15, Ui.FG);
+        View bubble = t != null ? t : mdBubble();
+        bubble.setOnLongClickListener(v -> {   // copy (text selection would need focus, which belongs to the input)
             android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
             if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("codex", it.text.toString()));
             toast("Copied");
@@ -376,15 +378,15 @@ public class ChatActivity extends Activity implements CodexService.Listener {
         });
         if ("info".equals(it.type)) { t.setTextColor(Ui.DIM); t.setTextSize(13); }
         if (isChat(it.type)) {
-            t.setBackground(Ui.round(mine ? Ui.ME : Ui.CARD, dp(18)));
-            t.setPadding(dp(14), dp(10), dp(14), dp(10));
+            bubble.setBackground(Ui.round(mine ? Ui.ME : Ui.CARD, dp(18)));
+            bubble.setPadding(dp(14), dp(10), dp(14), dp(10));
         } else {
-            t.setPadding(dp(6), dp(2), dp(6), dp(2));
+            bubble.setPadding(dp(6), dp(2), dp(6), dp(2));
         }
         LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tl.gravity = mine ? Gravity.END : Gravity.START;
         if (mine) tl.leftMargin = dp(48); else if (isChat(it.type)) tl.rightMargin = dp(32);
-        box.addView(t, tl);
+        box.addView(bubble, tl);
         box.setTag("chat");
         bind(box, it, expanded);
         return box;
@@ -399,12 +401,26 @@ public class ChatActivity extends Activity implements CodexService.Listener {
             return;
         }
         LinearLayout box = (LinearLayout) v;
+        if (box.getChildAt(0) instanceof MdView) {   // markdown bubble; the ▍ cursor while it grows
+            ((MdView) box.getChildAt(0)).setMarkdown(it.text.length() == 0 ? "…" : it.text.toString(), !it.done && it.text.length() > 0);
+            box.setVisibility(View.VISIBLE);
+            return;
+        }
         TextView t = (TextView) box.getChildAt(0);
         String s = it.text.toString();
         if ("agentMessage".equals(it.type) && s.isEmpty()) s = "…";
         if ("agentMessage".equals(it.type) && !it.done && !s.equals("…")) s = s + " ▍";   // growing, token by token
         if (!s.contentEquals(t.getText())) t.setText(s);
         box.setVisibility(View.VISIBLE);
+    }
+
+    private MdView mdBubble() {
+        MdView m = new MdView(this);
+        m.links = url -> {   // http(s), files and paths open in-app via Opener; sandbox: links are never spans
+            CodexService.Conv cv = conv();
+            Opener.open(this, cv == null || cv.profileN == 0 ? Linux.current : Profile.find(this, cv.profileN), url);
+        };
+        return m;
     }
 
     private LinearLayout approvalBox;
