@@ -273,4 +273,37 @@ public class LiveMapperTest {
         assertEquals("ls -la", LiveMapper.command(new org.json.JSONArray().put("bash").put("-lc").put("ls -la"), ""));
         assertEquals("git status", LiveMapper.command("git status", ""));
     }
+
+    /**
+     * A whole turn as the live socket delivers it to the chat (the order codex 0.174.0 emits: turn/started, user item,
+     * reasoning, plan, command with output, file change, agent deltas, tokens, turn/completed), typed in the Terminal:
+     * the chat ends with exactly the user bubble, every card in order, one assistant bubble, idle.
+     */
+    @Test public void fullLiveTurnFromTerminal() throws Exception {
+        CodexService.Conv c = conv();
+        String T = "{\"threadId\":\"" + TID + "\",";
+        note(c, "turn/started", T + "\"turn\":{\"id\":\"turn7\",\"status\":\"inProgress\",\"items\":[]}}");
+        note(c, "item/started", item("{\"type\":\"userMessage\",\"id\":\"u7\",\"content\":[{\"type\":\"text\",\"text\":\"run the tests\"}]}", false));
+        note(c, "item/completed", item("{\"type\":\"userMessage\",\"id\":\"u7\",\"content\":[{\"type\":\"text\",\"text\":\"run the tests\"}]}", true));
+        note(c, "item/started", item("{\"type\":\"reasoning\",\"id\":\"r7\",\"summary\":[],\"content\":[]}", false));
+        note(c, "item/reasoning/summaryTextDelta", T + "\"itemId\":\"r7\",\"delta\":\"**Running tests**\"}");
+        note(c, "item/completed", item("{\"type\":\"reasoning\",\"id\":\"r7\",\"summary\":[\"**Running tests**\"],\"content\":[]}", true));
+        note(c, "turn/plan/updated", T + "\"turnId\":\"turn7\",\"explanation\":null,\"plan\":[{\"step\":\"Run tests\",\"status\":\"inProgress\"}]}");
+        note(c, "item/started", item("{\"type\":\"commandExecution\",\"id\":\"c7\",\"command\":\"npm test\",\"cwd\":\"/w\",\"status\":\"inProgress\",\"commandActions\":[]}", false));
+        note(c, "item/commandExecution/outputDelta", T + "\"itemId\":\"c7\",\"delta\":\"ok 1\\n\"}");
+        note(c, "item/completed", item("{\"type\":\"commandExecution\",\"id\":\"c7\",\"command\":\"npm test\",\"cwd\":\"/w\",\"status\":\"completed\",\"commandActions\":[],\"aggregatedOutput\":\"ok 1\\n\",\"exitCode\":0}", true));
+        note(c, "item/started", item("{\"type\":\"agentMessage\",\"id\":\"m7\",\"text\":\"\"}", false));
+        for (String d : new String[]{"All ", "tests ", "pass."}) note(c, "item/agentMessage/delta", T + "\"itemId\":\"m7\",\"delta\":\"" + d + "\"}");
+        assertEquals("running", c.state);
+        assertEquals("All tests pass.", c.byId.get("m7").text.toString());
+        note(c, "item/completed", item("{\"type\":\"agentMessage\",\"id\":\"m7\",\"text\":\"All tests pass.\"}", true));
+        note(c, "thread/tokenUsage/updated", T + "\"turnId\":\"turn7\",\"tokenUsage\":{\"total\":{\"totalTokens\":900,\"inputTokens\":800,\"cachedInputTokens\":0,\"outputTokens\":100,\"reasoningOutputTokens\":0},\"last\":{\"totalTokens\":900,\"inputTokens\":800,\"cachedInputTokens\":0,\"outputTokens\":100,\"reasoningOutputTokens\":0},\"modelContextWindow\":null}}");
+        note(c, "turn/completed", T + "\"turn\":{\"id\":\"turn7\",\"status\":\"completed\",\"items\":[]}}");
+        StringBuilder order = new StringBuilder();
+        for (CodexService.Item it : c.items) order.append(Cards.isBubble(it.type) ? it.type : Cards.of(it).icon).append(' ');
+        assertEquals("userMessage 💭 ☰ $ agentMessage Σ ", order.toString());
+        assertEquals("idle", c.state);
+        for (CodexService.Item it : c.items) assertTrue(it.type + " done", it.done);
+        assertEquals("All tests pass.", c.preview);
+    }
 }
