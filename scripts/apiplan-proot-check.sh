@@ -30,7 +30,7 @@ echo "$A2" | grep -q 'apiplan present' && echo "AP_MIGRATE_IDEMPOTENT PASS" || {
 # A tampered copy is refused and never replaces what is installed.
 cp "$APIPLAN_TAR" "$WORK/bad.tar"; printf x >> "$WORK/bad.tar"; cp "$WORK/bad.tar" "$ROOT/usr/local/lib/mobilecodex/apiplan-source.tar"
 mv "$ROOT/opt/apiplan.sha" "$WORK/apiplan.sha.keep"
-A3=$(pr root 'sh /usr/local/lib/mobilecodex/migrate.sh apiplan' 2>&1 | tail -2)
+A3=$(pr root 'sh /usr/local/lib/mobilecodex/migrate.sh apiplan' 2>&1 | tail -2 || true)  # expected to fail (set -e)
 mv "$WORK/apiplan.sha.keep" "$ROOT/opt/apiplan.sha"; cp "$APIPLAN_TAR" "$ROOT/usr/local/lib/mobilecodex/apiplan-source.tar"
 echo "$A3" | grep -q 'checksum mismatch, refused' && [ -f "$ROOT/opt/apiplan/install.sh" ] \
   && echo "AP_TAMPER_REFUSED PASS" || { echo "AP_TAMPER_REFUSED FAIL: $A3"; exit 1; }
