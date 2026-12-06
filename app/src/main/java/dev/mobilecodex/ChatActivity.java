@@ -51,7 +51,8 @@ public class ChatActivity extends Activity implements CodexService.Listener {
             {"fork", "Fork this conversation", "y"},
             {"archive", "Archive this conversation", "y"},
             {"stop", "Interrupt the running turn", "y"},
-            {"expand", "Toggle expanded (harness) view", "y"},
+            {"expand", "Show/hide activity cards (tools, commands, files)", "y"},
+            {"live", "Live stream status / turn it on or off", "y"},
             {"quit", "Close this conversation", "y"},
             {"exit", "Close this conversation", "y"},
             {"usage", "Show usage limits", "y"},
@@ -614,6 +615,19 @@ public class ChatActivity extends Activity implements CodexService.Listener {
             case "archive": s.archive(threadId); finish(); break;
             case "stop": s.interrupt(threadId); break;
             case "expand": toggleExpanded(); break;
+            case "live": {
+                if ("off".equalsIgnoreCase(arg) || "on".equalsIgnoreCase(arg)) {
+                    Prefs.setLive(this, "on".equalsIgnoreCase(arg));
+                    local("Live stream " + arg.toLowerCase() + " for new turns (Simple engine).");
+                    break;
+                }
+                CodexService.Conv lc = conv();
+                LiveLink link = s.liveFor(lc);
+                local("Live stream: " + (!Prefs.live(this) ? "off (/live on)" : !s.liveAllowed(lc) ? "not used by the " + CodexService.engineTag(lc.engine) + " engine"
+                        : lc.live ? "connected · this chat and the Terminal share thread " + lc.sessionId
+                        : link != null && !link.error.isEmpty() ? "unavailable: " + link.error : "connects on the next message"));
+                break;
+            }
             case "quit":
             case "exit":
                 s.close(threadId);

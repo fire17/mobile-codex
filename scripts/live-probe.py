@@ -267,6 +267,48 @@ try:
         "item/agentMessage/delta" in methodsB and deltas == "".join(DELTAS), "deltas=%r" % deltas)
     res("L3b (B sees the turn complete: turn/completed)", "turn/completed" in methodsB)
     res("L3c (B's thread/loaded/list includes A's thread)", tid is not None and tid in json.dumps(loaded))
+
+    # L6: the Terminal shares the thread. The real TUI joins as `codex resume <tid> --remote unix://` in tmux (as the
+    # app's TmuxEngine launches it); a turn TYPED in that TUI must stream into the chat client B.
+    def sh(cmd, t=20):
+        r = subprocess.run(["bash", ASUSER, N, cmd], stdin=subprocess.DEVNULL, capture_output=True, timeout=t)
+        return (r.stdout + r.stderr).decode(errors="replace")
+    TS = "/tmp/mc-tmux-%sp.sock" % N
+    holder = subprocess.Popen(["bash", ASUSER, N, "exec tmux -S %s -f /dev/null -D" % TS],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(30):
+            if "ok" in sh("tmux -S %s display -p ok 2>/dev/null || tmux -S %s list-sessions >/dev/null 2>&1 && echo ok" % (TS, TS), 10):
+                break
+            time.sleep(0.3)
+        sh("tmux -S %s new-session -d -s tui -x 120 -y 40 \"/usr/local/bin/codex resume %s --remote unix:// 2>&1; echo TUI-EXITED rc=\\$?; sleep 30\"" % (TS, tid))
+        pane = ""
+        for _ in range(40):
+            time.sleep(0.5)
+            pane = sh("tmux -S %s capture-pane -p -t tui 2>&1" % TS, 10)
+            low = pane.lower()
+            if "trust" in low and "folder" in low:
+                sh("tmux -S %s send-keys -t tui Enter" % TS, 10)
+                continue
+            if "TUI-EXITED" in pane or "Ask Codex" in pane or "for shortcuts" in pane or "\u203a " in pane:
+                break
+        typed = "typed in the terminal"
+        sh("tmux -S %s send-keys -t tui -l '%s' && sleep 0.4 && tmux -S %s send-keys -t tui Enter" % (TS, typed, TS), 15)
+        gotT = B.drain("turn/completed", 45)
+        users = [((m.get("params") or {}).get("item") or {}) for m in gotT if m.get("method") in ("item/started", "item/completed")]
+        users = [u for u in users if u.get("type") == "userMessage"]
+        utext = " ".join(c.get("text", "") for u in users for c in (u.get("content") or []) if isinstance(c, dict))
+        tdeltas = "".join((m.get("params") or {}).get("delta", "") for m in gotT if m.get("method") == "item/agentMessage/delta")
+        print("TUI pane tail: %r" % "\n".join(pane.strip().splitlines()[-4:])[:300])
+        print("B after TUI turn: user=%r deltas=%r methods=%s" % (utext[:80], tdeltas[:80], sorted(set(m.get("method") for m in gotT if m.get("method")))[:14]))
+        res("L6 (a turn typed in the TUI --remote streams into the chat client: its user message + live deltas)",
+            typed in utext and tdeltas == "".join(DELTAS), "user=%r deltas=%r" % (utext[:60], tdeltas[:40]))
+    finally:
+        try:
+            sh("tmux -S %s kill-server 2>/dev/null" % TS, 10)
+        except Exception:
+            pass
+        holder.kill()
 except Exception as e:
     print("probe error: %s" % str(e)[:400])
     for c in (A, B):
