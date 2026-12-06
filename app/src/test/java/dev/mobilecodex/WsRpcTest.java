@@ -12,8 +12,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.io.PipedInputStream;
-import java.io.PipedOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -27,17 +25,45 @@ import java.util.concurrent.TimeUnit;
  */
 public class WsRpcTest {
 
+    /**
+     * In-memory byte pipe. java.io.Piped* streams break ("Pipe broken") once the thread that last wrote dies, which
+     * short-lived test threads do; this one only ends when closed.
+     */
+    static final class Pipe {
+        private final java.util.ArrayDeque<Integer> q = new java.util.ArrayDeque<>();
+        private boolean closed;
+        final InputStream in = new InputStream() {
+            @Override public int read() throws IOException {
+                synchronized (q) {
+                    while (q.isEmpty() && !closed) { try { q.wait(); } catch (InterruptedException e) { throw new IOException(e); } }
+                    return q.isEmpty() ? -1 : q.poll();
+                }
+            }
+            @Override public int read(byte[] b, int off, int len) throws IOException {
+                if (len == 0) return 0;
+                int first = read();
+                if (first < 0) return -1;
+                b[off] = (byte) first;
+                int n = 1;
+                synchronized (q) { while (n < len && !q.isEmpty()) b[off + n++] = (byte) (int) q.poll(); }
+                return n;
+            }
+            @Override public void close() { synchronized (q) { closed = true; q.notifyAll(); } }
+        };
+        final OutputStream out = new OutputStream() {
+            @Override public void write(int b) { synchronized (q) { q.add(b & 255); q.notifyAll(); } }
+            @Override public void write(byte[] b, int off, int len) { synchronized (q) { for (int i = 0; i < len; i++) q.add(b[off + i] & 255); q.notifyAll(); } }
+            @Override public void close() { synchronized (q) { closed = true; q.notifyAll(); } }
+        };
+    }
+
     /** Minimal server side: reads the upgrade, answers 101, then decodes masked frames. */
     static final class FakeServer {
-        final PipedInputStream fromClient = new PipedInputStream(1 << 20);
-        final PipedOutputStream toClient = new PipedOutputStream();
-        final OutputStream clientOut;
-        final InputStream clientIn;
-
-        FakeServer() throws IOException {
-            clientOut = new PipedOutputStream(fromClient);
-            clientIn = new PipedInputStream(toClient, 1 << 20);
-        }
+        private final Pipe c2s = new Pipe(), s2c = new Pipe();
+        final InputStream fromClient = c2s.in;
+        final OutputStream toClient = s2c.out;
+        final OutputStream clientOut = c2s.out;
+        final InputStream clientIn = s2c.in;
 
         String readUpgrade() throws IOException {
             ByteArrayOutputStream b = new ByteArrayOutputStream();
