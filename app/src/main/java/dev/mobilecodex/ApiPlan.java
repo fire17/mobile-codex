@@ -107,9 +107,14 @@ final class ApiPlan {
      * serve demand per-key tokens from every caller), pool/policy/fallback writes, daemon, hotswap, talk, kimi,
      * serve. Bare `usage` is excluded too: it can send a real 1-token Anthropic request.
      */
+    static final String REFRESH_OPENAI = "models --refresh --provider openai";
+
     static String allowed(String args) {
         String a = args.trim().replaceAll("\\s+", " ");
-        if (a.equals("models --refresh") || a.contains("--refresh")) return null;
+        // the ONE refresh allowed (APIPlan owner): openai only, <= 2 read-only GETs to the Codex models endpoint, writes
+        // only $APIPLAN_HOME/models.openai*.json. Bare `models --refresh` walks every provider (Kimi can refresh a token).
+        if (a.equals(REFRESH_OPENAI)) return a;
+        if (a.contains("--refresh")) return null;
         String[] ok = {"status", "models", "commands", "usage --provider openai --json", "usage --provider openai",
                 "keys list", "keys list --json", "doctor", "doctor --json", "sync", "help", "--help", "-h", "path"};
         for (String s : ok) if (a.equals(s)) return a;

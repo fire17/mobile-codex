@@ -171,10 +171,24 @@ public class ApiPlanActivity extends Activity {
         return card;
     }
 
+    private long refreshedAt;
+
     private LinearLayout doctorCard() {
+        LinearLayout acts = new LinearLayout(this);
+        TextView ref = Ui.chip(this, "Refresh models");
+        ref.setOnClickListener(v -> {
+            long left = 60000 - (System.currentTimeMillis() - refreshedAt);
+            if (left > 0) { Ui.toast(this, "Just refreshed, try again in " + (left / 1000 + 1) + " s"); return; }
+            refreshedAt = System.currentTimeMillis();
+            runCmd(ApiPlan.REFRESH_OPENAI);
+        });
+        acts.addView(ref);
         TextView full = Ui.chip(this, "Details");
         full.setOnClickListener(v -> runCmd("doctor"));
-        LinearLayout card = card("Health", full);
+        LinearLayout.LayoutParams fl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fl.leftMargin = dp(8);
+        acts.addView(full, fl);
+        LinearLayout card = card("Health", acts);
         doctorBox = new LinearLayout(this);
         doctorBox.setOrientation(LinearLayout.VERTICAL);
         doctorBox.setPadding(0, dp(6), 0, 0);
@@ -398,7 +412,8 @@ public class ApiPlanActivity extends Activity {
         String ok = ApiPlan.allowed(args);
         if (ok == null) {
             showOutput("apiplan " + args, "Not available from the app: only read-only commands run here "
-                    + "(status, models, commands, usage --provider openai, keys list, doctor, sync, path, help). "
+                    + "(status, models, commands, usage --provider openai, keys list, doctor, sync, path, help, "
+                    + "models --refresh --provider openai). "
                     + "The server: use Start above. Anything else: the terminal.");
             return;
         }
@@ -408,7 +423,10 @@ public class ApiPlanActivity extends Activity {
             String out = ApiPlan.run(this, p, ok, 90);
             ui.post(() -> {
                 busy = false;
-                if (!isFinishing()) showOutput("apiplan " + ok, out.isEmpty() ? "(no output)" : out);
+                if (!isFinishing()) {
+                    showOutput("apiplan " + ok, out.isEmpty() ? "(no output)" : out);
+                    if (ok.equals(ApiPlan.REFRESH_OPENAI)) refreshAll();
+                }
             });
         }, "apiplan-cmd").start();
     }
