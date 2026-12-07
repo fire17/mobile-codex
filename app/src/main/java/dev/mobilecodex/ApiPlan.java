@@ -148,7 +148,7 @@ final class ApiPlan {
     }
 
     /** Same per-account state dirs as migrate.sh step 12, explicit on every run. */
-    private static final String PRE = "export APIPLAN_HOME=\"$HOME/.apiplan\" APIPLAN_BIN=\"$HOME/.local/bin\" APIPLAN_CODEX_AUTH=\"$CODEX_HOME/auth.json\"; unset APIPLAN_OLLAMA APIPLAN_KIMI_HOME KIMI_CODE_HOME APIPLAN_KIMI_AUTH APIPLAN_KIMI_POOL_DIR; ";
+    private static final String PRE = "export APIPLAN_HOME=\"$HOME/.apiplan\" APIPLAN_BIN=\"$HOME/.local/bin\" APIPLAN_CODEX_AUTH=\"${CODEX_HOME:-$HOME/.codex}/auth.json\"; unset APIPLAN_OLLAMA APIPLAN_KIMI_HOME KIMI_CODE_HOME APIPLAN_KIMI_AUTH APIPLAN_KIMI_POOL_DIR; ";
 
     static final String[] ENV = {"NO_COLOR=1", "APIPLAN_NO_BUN=1", "BUN_RUNTIME_TRANSPILER_CACHE_PATH=0"};
 
