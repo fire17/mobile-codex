@@ -189,8 +189,9 @@ public class ApiPlanActivity extends Activity {
         LinearLayout chips = new LinearLayout(this);
         chips.setPadding(0, dp(10), 0, 0);
         String[][] quick = {
-                {"Status", "status"}, {"Models", "models"}, {"Commands", "commands"}, {"Usage", "usage"},
-                {"Keys", "keys list"}, {"Doctor", "doctor"}, {"Sync", "sync"}, {"Help", "--help"},
+                {"Status", "status"}, {"Models", "models"}, {"Commands", "commands"},
+                {"Usage", "usage --provider openai --json"}, {"Keys", "keys list"}, {"Doctor", "doctor"},
+                {"Sync", "sync"}, {"Path", "path"}, {"Help", "help"},
         };
         for (int i = 0; i < quick.length; i++) {
             String args = quick[i][1];
@@ -211,7 +212,7 @@ public class ApiPlanActivity extends Activity {
         prompt.setPadding(0, 0, dp(8), 0);
         row.addView(prompt);
         cmd = new EditText(this);
-        cmd.setHint("models --refresh");
+        cmd.setHint("models openai");
         cmd.setHintTextColor(Ui.DIM);
         cmd.setTextColor(Ui.FG);
         cmd.setTextSize(14);
@@ -263,22 +264,25 @@ public class ApiPlanActivity extends Activity {
         }
         renderAccounts();
         new Thread(() -> {
-            String h = inst ? ApiPlan.health(this, p) : null;
+            boolean up = inst && ApiPlan.up(p);
+            boolean keyOk = up && ApiPlan.keyWorks(this, p);
             String doc = inst ? ApiPlan.run(this, p, "doctor --json", 40) : "";
             ui.post(() -> {
                 if (isFinishing()) return;
-                if (inst) renderServer(p, h);
+                if (inst) renderServer(p, up, keyOk);
                 renderDoctor(doc, inst);
             });
         }, "apiplan-refresh").start();
     }
 
-    private void renderServer(Profile p, String health) {
-        boolean up = health != null;
+    private void renderServer(Profile p, boolean up, boolean keyOk) {
         boolean mine = ApiPlan.owned(p);
-        if (up) {
-            serverState.setText("● Running on port " + ApiPlan.port(p));
+        if (up && keyOk) {
+            serverState.setText("● Running on port " + ApiPlan.port(p) + " · key accepted");
             serverState.setTextColor(Ui.GREEN);
+        } else if (up) {
+            serverState.setText("◐ Running on port " + ApiPlan.port(p) + " · key not accepted (Server log)");
+            serverState.setTextColor(Ui.AMBER);
         } else if (mine) {
             serverState.setText("◌ Starting…");
             serverState.setTextColor(Ui.AMBER);
@@ -391,14 +395,20 @@ public class ApiPlanActivity extends Activity {
         if (p == null) return;
         if (!ApiPlan.installed(this, p)) { Ui.toast(this, "APIPlan is not installed for " + p.user() + " yet"); return; }
         if (busy) { Ui.toast(this, "Still running the last command"); return; }
-        if (args.equals("serve") || args.startsWith("serve ")) { Ui.toast(this, "Use Start in the Server card"); return; }
+        String ok = ApiPlan.allowed(args);
+        if (ok == null) {
+            showOutput("apiplan " + args, "Not available from the app: only read-only commands run here "
+                    + "(status, models, commands, usage --provider openai, keys list, doctor, sync, path, help). "
+                    + "The server: use Start above. Anything else: the terminal.");
+            return;
+        }
         busy = true;
-        showOutput("apiplan " + args, "…");
+        showOutput("apiplan " + ok, "…");
         new Thread(() -> {
-            String out = ApiPlan.run(this, p, args, 90);
+            String out = ApiPlan.run(this, p, ok, 90);
             ui.post(() -> {
                 busy = false;
-                if (!isFinishing()) showOutput("apiplan " + args, out.isEmpty() ? "(no output)" : out);
+                if (!isFinishing()) showOutput("apiplan " + ok, out.isEmpty() ? "(no output)" : out);
             });
         }, "apiplan-cmd").start();
     }

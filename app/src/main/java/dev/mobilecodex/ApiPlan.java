@@ -53,11 +53,11 @@ final class ApiPlan {
     static synchronized String start(Context c, Profile p) {
         if (owned(p)) return null;
         if (!installed(c, p)) return "APIPlan is not installed for " + p.user() + " yet";
-        String script = "mkdir -p \"$HOME/.apiplan\"; K=\"$HOME/.apiplan/serve.key\"; "
+        String script = PRE + "mkdir -p \"$HOME/.apiplan\"; K=\"$HOME/.apiplan/serve.key\"; "
                 + "[ -s \"$K\" ] || head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n' > \"$K\"; chmod 600 \"$K\"; "
                 + "exec apiplan serve --port " + port(p) + " --key-file \"$K\"";
         try {
-            Process pr = Linux.shAs(c, p, script, "NO_COLOR=1").start();
+            Process pr = Linux.shAs(c, p, script, ENV).start();
             pr.getOutputStream().close();
             StringBuffer buf = new StringBuffer();
             logs.put(p.n, buf);
@@ -76,31 +76,53 @@ final class ApiPlan {
         if (pr != null) pr.destroy();
     }
 
-    /** GET /health with the account's key: the body, or null when nothing answers on its port. Off the UI thread. */
-    static String health(Context c, Profile p) {
+    /** Server answers on its port at all (GET /health is public liveness: it does not check the key). */
+    static boolean up(Profile p) { return httpCode(p, "/health", null) == 200; }
+
+    /** The account's key is accepted (GET /v1/models with Bearer = an authenticated, read-only call). */
+    static boolean keyWorks(Context c, Profile p) {
+        String k = key(c, p);
+        return !k.isEmpty() && httpCode(p, "/v1/models", k) == 200;
+    }
+
+    /** HTTP status for a loopback GET, or -1 when nothing answers. Off the UI thread. */
+    private static int httpCode(Profile p, String path, String bearer) {
         HttpURLConnection h = null;
         try {
-            h = (HttpURLConnection) new URL(url(p) + "/health").openConnection();
+            h = (HttpURLConnection) new URL(url(p) + path).openConnection();
             h.setConnectTimeout(1500);
-            h.setReadTimeout(2500);
-            String k = key(c, p);
-            if (!k.isEmpty()) h.setRequestProperty("Authorization", "Bearer " + k);
-            int code = h.getResponseCode();
-            InputStream in = code < 400 ? h.getInputStream() : h.getErrorStream();
-            String body = in == null ? "" : readAll(in, 8000);
-            return code < 400 ? body : null;
+            h.setReadTimeout(4000);
+            if (bearer != null) h.setRequestProperty("Authorization", "Bearer " + bearer);
+            return h.getResponseCode();
         } catch (Exception e) {
-            return null;
+            return -1;
         } finally {
             if (h != null) h.disconnect();
         }
+    }
+
+    /**
+     * Read-only apiplan commands the app may run (APIPlan owner, against tar 20988ca6). Anything that mutates or
+     * spends is refused: update/install/prune/add/rename/rm, keys new|revoke|freeze (a keys-store key would make
+     * serve demand per-key tokens from every caller), pool/policy/fallback writes, daemon, hotswap, talk, kimi,
+     * serve. Bare `usage` is excluded too: it can send a real 1-token Anthropic request.
+     */
+    static String allowed(String args) {
+        String a = args.trim().replaceAll("\\s+", " ");
+        if (a.equals("models --refresh") || a.contains("--refresh")) return null;
+        String[] ok = {"status", "models", "commands", "usage --provider openai --json", "usage --provider openai",
+                "keys list", "keys list --json", "doctor", "doctor --json", "sync", "help", "--help", "-h", "path"};
+        for (String s : ok) if (a.equals(s)) return a;
+        // models <provider>: one plain word only (the args go through /bin/sh, so nothing else gets past this)
+        if (a.matches("models [a-z][a-z0-9-]{0,31}")) return a;
+        return null;
     }
 
     /** `apiplan <args>` as p, plain text (no colors), at most ~64 KB, killed after timeoutSec. Off the UI thread. */
     static String run(Context c, Profile p, String args, int timeoutSec) {
         StringBuffer out = new StringBuffer();
         try {
-            Process pr = Linux.shAs(c, p, "apiplan " + args + " </dev/null", "NO_COLOR=1").start();
+            Process pr = Linux.shAs(c, p, PRE + "apiplan " + args + " </dev/null", ENV).start();
             pr.getOutputStream().close();
             Thread t = new Thread(() -> drain(pr, out), "apiplan-run");
             t.setDaemon(true);
@@ -124,6 +146,11 @@ final class ApiPlan {
         } catch (Exception ignored) {
         }
     }
+
+    /** Same per-account state dirs as migrate.sh step 12, explicit on every run. */
+    private static final String PRE = "export APIPLAN_HOME=\"$HOME/.apiplan\" APIPLAN_BIN=\"$HOME/.local/bin\" APIPLAN_CODEX_AUTH=\"$CODEX_HOME/auth.json\"; unset APIPLAN_OLLAMA APIPLAN_KIMI_HOME KIMI_CODE_HOME APIPLAN_KIMI_AUTH APIPLAN_KIMI_POOL_DIR; ";
+
+    static final String[] ENV = {"NO_COLOR=1", "APIPLAN_NO_BUN=1", "BUN_RUNTIME_TRANSPILER_CACHE_PATH=0"};
 
     private static String readSmall(File f) {
         try (InputStream in = new FileInputStream(f)) {
