@@ -103,6 +103,8 @@ echo 'AP_CROSS_LOG PASS codex2 cannot read codex1 install log'
 cat > "$ROOT/tmp/ap-serve-check.sh" <<'SH'
 set -u
 export APIPLAN_HOME="$HOME/.apiplan" APIPLAN_BIN="$HOME/.local/bin" APIPLAN_CODEX_AUTH="$CODEX_HOME/auth.json" NO_COLOR=1
+# same PATH as the app gives an account (Linux.java: PATH + ":" + home + "/.local/bin")
+export PATH="$PATH:$HOME/.local/bin"
 unset APIPLAN_OLLAMA APIPLAN_KIMI_HOME KIMI_CODE_HOME APIPLAN_KIMI_AUTH APIPLAN_KIMI_POOL_DIR
 K="$HOME/.apiplan/serve.key"; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$K"; chmod 600 "$K"
 apiplan serve --port 8787 --key-file "$K" > "$HOME/.tmp/serve.log" 2>&1 &
