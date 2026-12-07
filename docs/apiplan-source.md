@@ -1,7 +1,7 @@
 # APIPlan source in Mobile Codex (branch mobile-codex-api-plan)
 
-- File: `app/src/main/assets/apiplan-source.tar`, source tree `4ba734f3e56c90a98fbe7f1cf07fcdefcb48f744`,
-  SHA256 `20988ca69403d0135e532ce25781e1a62b86720c1a25b57dadec1fd9beef78c4`.
+- File: `app/src/main/assets/apiplan-source.tar`, source tree `59caaa9d49e91ef3ccbbb629cd04f352fd47327f`,
+  SHA256 `b095e45b8e20a6cfb6809e25429bce8ae7b286881f364b118255c224d61becfa`.
 - Content and privacy confirmed by the APIPlan owner; re-scanned independently before commit. Source only: no Git history,
   no private audit reports.
 - On the phone (migrate.sh step 12): root checks the SHA256 (any other bytes are refused), unpacks read-only to

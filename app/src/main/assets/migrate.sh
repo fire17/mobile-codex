@@ -142,13 +142,13 @@ install_bun() {
   [ $ok = 1 ] && $BUN --version >/dev/null 2>&1
 }
 
-# APIPlan (Tami ACE693D9): the exact reviewed source export (tree 4ba734f3), shipped inside the APK and copied next to
+# APIPlan (Tami ACE693D9): the exact reviewed source export (tree 59caaa9d), shipped inside the APK and copied next to
 # this script by the app. Root unpacks it read-only into /opt/apiplan (files 444, dirs 555, owner root, in proot's
 # ownership records too) and refuses any other bytes. Each account then installs its OWN commands (~/.local/bin) and
 # state (~/.apiplan) from it, as its own user (`migrate.sh user 12`). No login is read or changed; Ollama/Kimi unset.
 APIPLAN=/opt/apiplan
 APIPLAN_TAR=/usr/local/lib/mobilecodex/apiplan-source.tar
-APIPLAN_SHA=20988ca69403d0135e532ce25781e1a62b86720c1a25b57dadec1fd9beef78c4
+APIPLAN_SHA=b095e45b8e20a6cfb6809e25429bce8ae7b286881f364b118255c224d61becfa
 unlock_rm() { [ -e "$1" ] || return 0; chmod -R u+w "$1" 2>/dev/null; rm -rf "$1"; rm -f "${1%/*}/.proot-meta-file.${1##*/}"; }
 install_apiplan() {
   if [ "$(cat $APIPLAN.sha 2>/dev/null)" = "$APIPLAN_SHA" ] && [ -f $APIPLAN/install.sh ]; then echo "apiplan present"; return 0; fi

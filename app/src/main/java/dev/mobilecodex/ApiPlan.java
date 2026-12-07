@@ -85,6 +85,51 @@ final class ApiPlan {
         return !k.isEmpty() && httpCode(p, "/v1/models", k) == 200;
     }
 
+    /** The dashboard (APIPlan's own static page) with the key in the #fragment, which never reaches a server log. */
+    static String dashboardUrl(Context c, Profile p) {
+        String k = key(c, p);
+        return url(p) + "/dashboard" + (k.isEmpty() ? "" : "#key=" + k);
+    }
+
+    /**
+     * One user-tapped test call: POST /v1/chat/completions on the account's own server with the given key.
+     * Returns "HTTP <code> · <ms> ms\n<reply text or error body>". Real inference on the account's plan, one per tap.
+     */
+    static String test(Profile p, String key, String model, String prompt) {
+        HttpURLConnection h = null;
+        long a = System.currentTimeMillis();
+        try {
+            org.json.JSONObject body = new org.json.JSONObject()
+                    .put("model", model)
+                    .put("max_tokens", 200)
+                    .put("messages", new org.json.JSONArray().put(new org.json.JSONObject().put("role", "user").put("content", prompt)));
+            h = (HttpURLConnection) new URL(url(p) + "/v1/chat/completions").openConnection();
+            h.setConnectTimeout(3000);
+            h.setReadTimeout(120000);
+            h.setDoOutput(true);
+            h.setRequestMethod("POST");
+            h.setRequestProperty("Content-Type", "application/json");
+            if (key != null && !key.isEmpty()) h.setRequestProperty("Authorization", "Bearer " + key);
+            try (java.io.OutputStream o = h.getOutputStream()) { o.write(body.toString().getBytes(StandardCharsets.UTF_8)); }
+            int code = h.getResponseCode();
+            InputStream in = code < 400 ? h.getInputStream() : h.getErrorStream();
+            String raw = in == null ? "" : readAll(in, 20000);
+            String text = raw;
+            try {
+                org.json.JSONObject o = new org.json.JSONObject(raw);
+                if (o.has("choices")) text = o.getJSONArray("choices").getJSONObject(0).getJSONObject("message").optString("content", raw);
+                String served = o.optString("model", "");
+                if (!served.isEmpty()) text = "model: " + served + "\n\n" + text;
+            } catch (Exception ignored) {
+            }
+            return "HTTP " + code + " · " + (System.currentTimeMillis() - a) + " ms\n" + text.trim();
+        } catch (Exception e) {
+            return "No answer: " + e.getMessage() + " (is the server started?)";
+        } finally {
+            if (h != null) h.disconnect();
+        }
+    }
+
     /** HTTP status for a loopback GET, or -1 when nothing answers. Off the UI thread. */
     private static int httpCode(Profile p, String path, String bearer) {
         HttpURLConnection h = null;
@@ -120,6 +165,31 @@ final class ApiPlan {
         for (String s : ok) if (a.equals(s)) return a;
         // models <provider>: one plain word only (the args go through /bin/sh, so nothing else gets past this)
         if (a.matches("models [a-z][a-z0-9-]{0,31}")) return a;
+        // read-only management views (APIPlan owner): no confirm needed
+        if (a.equals("keys usage") || a.equals("keys usage --json") || a.equals("people") || a.equals("people list")
+                || a.equals("people list --json")) return a;
+        if (a.matches("people children " + ID + " --json")) return a;
+        return null;
+    }
+
+    /** Ids, labels, persons: plain tokens only, so nothing can reach /bin/sh as syntax. */
+    static final String ID = "[A-Za-z0-9][A-Za-z0-9._-]{0,47}";
+
+    /**
+     * Management writes, allowed ONLY after the user confirmed a dialog (APIPlan owner, 20988ca6): keys new / revoke /
+     * freeze / unfreeze / rename, and per-person policy (exposure, pin, agent-key, children on/off). The owner
+     * --key-file key keeps working after `keys new` (it is matched first, as LEGACY). Never: people propose/classify
+     * --write, pool, policy, fallback. Returns the normalized args, or null.
+     */
+    static String allowedWrite(String args) {
+        String a = args.trim().replaceAll("\\s+", " ");
+        if (a.matches("keys new " + ID)) return a;
+        if (a.matches("keys (revoke|freeze|unfreeze|enable|disable) " + ID)) return a;
+        if (a.matches("keys (rename|label) " + ID + " " + ID)) return a;
+        if (a.matches("people exposure " + ID + " (none|view|alerts)")) return a;
+        if (a.matches("people pin " + ID + " (anthropic|openai) " + ID)) return a;
+        if (a.matches("people agent-key " + ID)) return a;
+        if (a.matches("people children " + ID + " --(enable|disable)")) return a;
         return null;
     }
 

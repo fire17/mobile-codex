@@ -102,6 +102,8 @@ final class Profile {
         for (int i = list.size() - 1; i >= 0; i--) if (list.get(i).n == n) list.remove(i);
         save(c, list);
         Opener.history(c).clear(n); // a later account reusing codexN must not inherit this one's open history
+        // the APIPlan dashboard keeps its owner key in WebView localStorage: drop it with the account
+        try { new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> android.webkit.WebStorage.getInstance().deleteAllData()); } catch (Exception ignored) {}
     }
 
     /** Label = the account email from account/read; kept in app-private storage only, never logged. */

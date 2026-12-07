@@ -87,8 +87,11 @@ public class ApiPlanActivity extends Activity {
         root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         col.addView(serverCard());
+        col.addView(testCard());
         col.addView(accountsCard());
         col.addView(doctorCard());
+        col.addView(keysCard());
+        col.addView(peopleCard());
         col.addView(commandsCard());
         setContentView(root);
     }
@@ -160,6 +163,192 @@ public class ApiPlanActivity extends Activity {
         serverHint.setPadding(0, dp(10), 0, 0);
         card.addView(serverHint);
         return card;
+    }
+
+    // ------------------------------------------------------------ test + dashboard
+
+    private EditText testModel, testPrompt;
+    private TextView testOut;
+
+    private LinearLayout testCard() {
+        TextView dash = Ui.chip(this, "Open dashboard");
+        dash.setOnClickListener(v -> {
+            Profile p = profile();
+            if (p == null) return;
+            if (ApiPlan.key(this, p).isEmpty()) { Ui.toast(this, "Start the server once first"); return; }
+            BrowserActivity.openUrl(this, ApiPlan.dashboardUrl(this, p), p.n, null);
+        });
+        LinearLayout card = card("Test the server", dash);
+        TextView note = Ui.text(this, "Sends one real request through this account's server (uses your ChatGPT plan). "
+                + "Leave the key empty to use this account's own key.", 12, Ui.DIM);
+        note.setPadding(0, dp(6), 0, 0);
+        card.addView(note);
+        testModel = field("model", "gpt");
+        card.addView(testModel);
+        EditText testKey = field("key (optional)", "");
+        card.addView(testKey);
+        testPrompt = field("prompt", "Say hi in five words");
+        testPrompt.setSingleLine(false);
+        testPrompt.setMinLines(2);
+        card.addView(testPrompt);
+        Button send = Ui.pill(this, "Send", android.graphics.Color.WHITE, android.graphics.Color.BLACK);
+        send.setTextSize(13);
+        send.setPadding(dp(14), dp(6), dp(14), dp(6));
+        LinearLayout.LayoutParams sl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sl.topMargin = dp(10);
+        card.addView(send, sl);
+        testOut = Ui.text(this, "", 13, Ui.FG);
+        testOut.setTextIsSelectable(true);
+        testOut.setPadding(dp(10), dp(8), dp(10), dp(8));
+        testOut.setBackground(Ui.round(Ui.BG, dp(10)));
+        testOut.setVisibility(View.GONE);
+        LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tl.topMargin = dp(10);
+        card.addView(testOut, tl);
+        send.setOnClickListener(v -> {
+            Profile p = profile();
+            if (p == null) return;
+            String model = testModel.getText().toString().trim();
+            String prompt = testPrompt.getText().toString().trim();
+            if (model.isEmpty() || prompt.isEmpty()) { Ui.toast(this, "Model and prompt, please"); return; }
+            String k = testKey.getText().toString().trim();
+            String useKey = k.isEmpty() ? ApiPlan.key(this, p) : k;
+            send.setEnabled(false);
+            testOut.setVisibility(View.VISIBLE);
+            testOut.setText("Sending to " + ApiPlan.url(p) + " · " + model + " …");
+            new Thread(() -> {
+                String r = ApiPlan.test(p, useKey, model, prompt);
+                ui.post(() -> { send.setEnabled(true); if (!isFinishing()) testOut.setText(r); });
+            }, "apiplan-test").start();
+        });
+        return card;
+    }
+
+    private EditText field(String hint, String value) {
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setText(value);
+        e.setHintTextColor(Ui.DIM);
+        e.setTextColor(Ui.FG);
+        e.setTextSize(14);
+        e.setSingleLine(true);
+        e.setBackground(Ui.round(Ui.CHIP, dp(12)));
+        e.setPadding(dp(12), dp(8), dp(12), dp(8));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(8);
+        e.setLayoutParams(lp);
+        return e;
+    }
+
+    // ------------------------------------------------------------ keys + people (writes only after a confirm)
+
+    private LinearLayout keysCard() {
+        LinearLayout card = card("Keys", null);
+        TextView note = Ui.text(this, "Sub-keys for apps and devices. A new key is shown once: copy it then. "
+                + "This account's own server key keeps working.", 12, Ui.DIM);
+        note.setPadding(0, dp(6), 0, 0);
+        card.addView(note);
+        card.addView(chipRow(new String[][]{{"List", "keys list"}, {"Usage", "keys usage"}}, false));
+        card.addView(chipRow(new String[][]{{"+ New key", "keys new %label"}, {"Revoke", "keys revoke %id"},
+                {"Freeze", "keys freeze %id"}, {"Unfreeze", "keys unfreeze %id"}, {"Rename", "keys label %id %label"}}, true));
+        return card;
+    }
+
+    private LinearLayout peopleCard() {
+        LinearLayout card = card("People", null);
+        TextView note = Ui.text(this, "Who uses this server, what they may see, and their sub-keys.", 12, Ui.DIM);
+        note.setPadding(0, dp(6), 0, 0);
+        card.addView(note);
+        card.addView(chipRow(new String[][]{{"List", "people list"}, {"Sub-keys of…", "people children %person --json"}}, false));
+        card.addView(chipRow(new String[][]{{"Exposure", "people exposure %person %level"}, {"Pin pool", "people pin %person %provider %subpool"},
+                {"Agent key", "people agent-key %person"}, {"Sub-keys on", "people children %person --enable"},
+                {"Sub-keys off", "people children %person --disable"}}, true));
+        return card;
+    }
+
+    /** A scrollable row of chips. Placeholders (%id, %label, …) are asked for first; write=true asks to confirm. */
+    private HorizontalScrollView chipRow(String[][] items, boolean write) {
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setPadding(0, dp(10), 0, 0);
+        for (int i = 0; i < items.length; i++) {
+            String label = items[i][0], tmpl = items[i][1];
+            TextView c = Ui.chip(this, label);
+            if (write) c.setTextColor(Ui.AMBER);
+            c.setOnClickListener(v -> fill(label, tmpl, write));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) lp.leftMargin = dp(8);
+            row.addView(c, lp);
+        }
+        hs.addView(row);
+        return hs;
+    }
+
+    private void fill(String title, String tmpl, boolean write) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("%([a-z]+)").matcher(tmpl);
+        java.util.List<String> names = new java.util.ArrayList<>();
+        while (m.find()) names.add(m.group(1));
+        if (names.isEmpty()) { submit(title, tmpl, write); return; }
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(20), dp(8), dp(20), 0);
+        java.util.List<EditText> inputs = new java.util.ArrayList<>();
+        for (String nm : names) {
+            EditText e = field(hint(nm), "");
+            form.addView(e);
+            inputs.add(e);
+        }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(form)
+                .setPositiveButton("Next", (d, w) -> {
+                    String a = tmpl;
+                    for (int i = 0; i < names.size(); i++) a = a.replace("%" + names.get(i), inputs.get(i).getText().toString().trim());
+                    submit(title, a, write);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private static String hint(String nm) {
+        switch (nm) {
+            case "id": return "key id (from List)";
+            case "label": return "label, e.g. laptop";
+            case "person": return "person id (from People › List)";
+            case "level": return "none, view or alerts";
+            case "provider": return "openai or anthropic";
+            case "subpool": return "subpool name";
+            default: return nm;
+        }
+    }
+
+    private void submit(String title, String args, boolean write) {
+        if (!write) { runCmd(args); return; }
+        String ok = ApiPlan.allowedWrite(args);
+        if (ok == null) { Ui.toast(this, "Use plain names: letters, digits, . _ -"); return; }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(title + "?")
+                .setMessage("apiplan " + ok + "\n\nThis changes " + profile().user() + "'s APIPlan.")
+                .setPositiveButton("Do it", (d, w) -> runWrite(ok))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void runWrite(String ok) {
+        Profile p = profile();
+        if (p == null || busy) return;
+        busy = true;
+        showOutput("apiplan " + ok, "…");
+        new Thread(() -> {
+            String out = ApiPlan.run(this, p, ok, 60);
+            ui.post(() -> {
+                busy = false;
+                if (isFinishing()) return;
+                // a new key / agent key is printed once: show it selectable here and nowhere else (never logged)
+                showOutput("apiplan " + ok, out.isEmpty() ? "(no output)" : out);
+            });
+        }, "apiplan-write").start();
     }
 
     private LinearLayout accountsCard() {
