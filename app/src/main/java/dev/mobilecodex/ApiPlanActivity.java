@@ -278,16 +278,44 @@ public class ApiPlanActivity extends Activity {
         return card;
     }
 
+    private TextView peopleState;
+    private HorizontalScrollView peopleWrites;
+    private boolean peopleReady;
+
     private LinearLayout peopleCard() {
         LinearLayout card = card("People", null);
         TextView note = Ui.text(this, "Who uses this server, what they may see, and their sub-keys.", 12, Ui.DIM);
         note.setPadding(0, dp(6), 0, 0);
         card.addView(note);
-        card.addView(chipRow(new String[][]{{"List", "people list"}, {"Sub-keys of…", "people children %person --json"}}, false));
-        card.addView(chipRow(new String[][]{{"Exposure", "people exposure %person %level"}, {"Pin pool", "people pin %person %provider %subpool"},
-                {"Agent key", "people agent-key %person"}, {"Sub-keys on", "people children %person --enable"},
-                {"Sub-keys off", "people children %person --disable"}}, true));
+        peopleState = Ui.text(this, "…", 12, Ui.DIM);
+        peopleState.setPadding(0, dp(6), 0, 0);
+        card.addView(peopleState);
+        card.addView(chipRow(new String[][]{{"List", "people list"}, {"Unmapped", "people list --unmapped"},
+                {"Sub-keys of…", "people children %person --json"}}, false));
+        peopleWrites = chipRow(new String[][]{{"Exposure", "people exposure %person %level"}, {"Pin pool", "people pin %person %provider %subpool"},
+                {"Sub-keys on", "people children %person --enable"}, {"Sub-keys off", "people children %person --disable"}}, true);
+        card.addView(peopleWrites);
+        // agent-key only prints the person's agent key id: a read, no confirm
+        card.addView(chipRow(new String[][]{{"Agent key of…", "people agent-key %person"}}, false));
         return card;
+    }
+
+    /** People edits need a policy.json with that person in it; on a fresh phone there is none (zero-config). */
+    private void renderPeople(String json) {
+        int count = -1;
+        try { count = new JSONObject(json.substring(json.indexOf('{'))).getJSONArray("people").length(); } catch (Exception ignored) { }
+        peopleReady = count > 0;
+        if (count > 0) {
+            peopleState.setText(count + " people in this account's policy");
+            peopleState.setTextColor(Ui.GREEN);
+        } else {
+            peopleState.setText(count == 0
+                    ? "No people policy yet: every key is its own person, so there is nobody to edit. "
+                      + "Exposure, pool pins and sub-key switches work once a policy lists people."
+                    : "Could not read people (is APIPlan installed?)");
+            peopleState.setTextColor(Ui.AMBER);
+        }
+        peopleWrites.setAlpha(peopleReady ? 1f : 0.4f);
     }
 
     /** A scrollable row of chips. Placeholders (%id, %label, …) are asked for first; write=true asks to confirm. */
@@ -310,6 +338,10 @@ public class ApiPlanActivity extends Activity {
     }
 
     private void fill(String title, String tmpl, boolean write) {
+        if (write && tmpl.startsWith("people ") && !peopleReady) {
+            Ui.toast(this, "No people policy yet on this account: nothing to edit");
+            return;
+        }
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("%([a-z]+)").matcher(tmpl);
         java.util.List<String> names = new java.util.ArrayList<>();
         while (m.find()) names.add(m.group(1));
@@ -369,7 +401,7 @@ public class ApiPlanActivity extends Activity {
             ui.post(() -> {
                 busy = false;
                 if (isFinishing()) return;
-                // a new key / agent key is printed once: show it selectable here and nowhere else (never logged)
+                // a new key is printed once: show it selectable here and nowhere else (never logged)
                 showOutput("apiplan " + ok, out.isEmpty() ? "(no output)" : out);
             });
         }, "apiplan-write").start();
@@ -418,12 +450,15 @@ public class ApiPlanActivity extends Activity {
         String[][] quick = {
                 {"Status", "status"}, {"Models", "models"}, {"Commands", "commands"},
                 {"Usage", "usage --provider openai --json"}, {"Keys", "keys list"}, {"Doctor", "doctor"},
-                {"Sync", "sync"}, {"Path", "path"}, {"Help", "help"},
+                {"Sync preview", "sync --dry-run"}, {"Sync", "sync"}, {"Path", "path"}, {"Help", "help"},
         };
         for (int i = 0; i < quick.length; i++) {
-            String args = quick[i][1];
-            TextView c = Ui.chip(this, quick[i][0]);
-            c.setOnClickListener(v -> runCmd(args));
+            String label = quick[i][0], args = quick[i][1];
+            TextView c = Ui.chip(this, label);
+            // sync rewrites the command shims: amber, and it asks first
+            boolean write = args.equals("sync");
+            if (write) c.setTextColor(Ui.AMBER);
+            c.setOnClickListener(v -> { if (write) submit(label, args, true); else runCmd(args); });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             if (i > 0) lp.leftMargin = dp(8);
             chips.addView(c, lp);
@@ -494,10 +529,12 @@ public class ApiPlanActivity extends Activity {
             boolean up = inst && ApiPlan.up(p);
             boolean keyOk = up && ApiPlan.keyWorks(this, p);
             String doc = inst ? ApiPlan.run(this, p, "doctor --json", 40) : "";
+            String ppl = inst ? ApiPlan.run(this, p, "people list --json", 30) : "";
             ui.post(() -> {
                 if (isFinishing()) return;
                 if (inst) renderServer(p, up, keyOk);
                 renderDoctor(doc, inst);
+                renderPeople(ppl);
             });
         }, "apiplan-refresh").start();
     }

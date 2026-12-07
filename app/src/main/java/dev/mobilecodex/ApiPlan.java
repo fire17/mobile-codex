@@ -161,7 +161,7 @@ final class ApiPlan {
         if (a.equals(REFRESH_OPENAI)) return a;
         if (a.contains("--refresh")) return null;
         String[] ok = {"status", "models", "commands", "usage --provider openai --json", "usage --provider openai",
-                "keys list", "keys list --json", "doctor", "doctor --json", "sync", "help", "--help", "-h", "path"};
+                "keys list", "keys list --json", "doctor", "doctor --json", "sync --dry-run", "help", "--help", "-h", "path"};
         for (String s : ok) if (a.equals(s)) return a;
         // models <provider>: one plain word only (the args go through /bin/sh, so nothing else gets past this)
         if (a.matches("models [a-z][a-z0-9-]{0,31}")) return a;
@@ -169,6 +169,7 @@ final class ApiPlan {
         if (a.equals("keys usage") || a.equals("keys usage --json") || a.equals("people") || a.equals("people list")
                 || a.equals("people list --json")) return a;
         if (a.matches("people children " + ID + " --json")) return a;
+        if (a.equals("people list --unmapped") || a.matches("people agent-key " + ID)) return a; // reads (prints an id)
         // GREEN (APIPlan owner, tree 59caaa9d): local reads, no network, no spend, no token printed
         String J = "( --json)?";
         String SINCE = "( --since [0-9]{1,4}[mhd])?";
@@ -202,12 +203,12 @@ final class ApiPlan {
      */
     static String allowedWrite(String args) {
         String a = args.trim().replaceAll("\\s+", " ");
+        if (a.equals("sync")) return a;                                       // rebuilds this account's command shims
         if (a.matches("keys new " + ID)) return a;
         if (a.matches("keys (revoke|freeze|unfreeze|enable|disable) " + ID)) return a;
         if (a.matches("keys (rename|label) " + ID + " " + ID)) return a;
         if (a.matches("people exposure " + ID + " (none|view|alerts)")) return a;
         if (a.matches("people pin " + ID + " (anthropic|openai) " + ID)) return a;
-        if (a.matches("people agent-key " + ID)) return a;
         if (a.matches("people children " + ID + " --(enable|disable)")) return a;
         return null;
     }
@@ -242,7 +243,7 @@ final class ApiPlan {
     }
 
     /** Same per-account state dirs as migrate.sh step 12, explicit on every run. */
-    private static final String PRE = "export APIPLAN_HOME=\"$HOME/.apiplan\" APIPLAN_BIN=\"$HOME/.local/bin\" APIPLAN_CODEX_AUTH=\"${CODEX_HOME:-$HOME/.codex}/auth.json\"; unset APIPLAN_OLLAMA APIPLAN_KIMI_HOME KIMI_CODE_HOME APIPLAN_KIMI_AUTH APIPLAN_KIMI_POOL_DIR; ";
+    private static final String PRE = "export APIPLAN_HOME=\"$HOME/.apiplan\" APIPLAN_BIN=\"$HOME/.local/bin\" APIPLAN_CODEX_AUTH=\"${CODEX_HOME:-$HOME/.codex}/auth.json\"; unset APIPLAN_OLLAMA APIPLAN_KIMI_HOME KIMI_CODE_HOME APIPLAN_KIMI_AUTH APIPLAN_KIMI_POOL_DIR APIPLAN_ALERT_CMD; ";
 
     static final String[] ENV = {"NO_COLOR=1", "APIPLAN_NO_BUN=1", "BUN_RUNTIME_TRANSPILER_CACHE_PATH=0"};
 
