@@ -40,6 +40,33 @@ final class Migrations {
     private static boolean perAccount(int n) { return n == 5 || n == 7 || n == 8 || n == 12; }
 
     static volatile String status = "";   // "Updating Linux… (step k/N: description)" or a failure line
+    /** Live log of the current/last update (status lines with timings + each command's output tail), for the UI. */
+    static final StringBuffer log = new StringBuffer();
+    private static long t0;
+
+    private static void say(String s) {
+        status = s;
+        logLine("▸ " + s.replace("Updating Linux… ", ""));
+        Stages.changedPublic();
+    }
+
+    static void logLine(String s) {
+        long ms = t0 == 0 ? 0 : System.currentTimeMillis() - t0;
+        log.append(String.format(java.util.Locale.US, "[%5.1fs] ", ms / 1000.0)).append(s).append('\n');
+        if (log.length() > 60000) log.delete(0, log.length() - 60000);
+    }
+
+    /** capture + the last lines of its output into the log (never auth.json contents: these scripts never print it). */
+    private static String step(String label, ProcessBuilder pb) {
+        long a = System.currentTimeMillis();
+        String out = capture(pb);
+        String tail = out.trim();
+        String[] ls = tail.isEmpty() ? new String[0] : tail.split("\n");
+        StringBuilder t = new StringBuilder();
+        for (int i = Math.max(0, ls.length - 4); i < ls.length; i++) t.append("      ").append(ls[i]).append('\n');
+        logLine(label + "  (" + (System.currentTimeMillis() - a) + " ms)" + (t.length() > 0 ? "\n" + t.toString().replaceAll("\n$", "") : ""));
+        return out;
+    }
     static volatile boolean running;
     private static final Object lock = new Object();
 
@@ -79,6 +106,9 @@ final class Migrations {
     static String run(Context c) {
         synchronized (lock) {
             running = true;
+            log.setLength(0);
+            t0 = System.currentTimeMillis();
+            logLine("start · schema " + schema(c) + " → " + ROOTFS_SCHEMA);
             try {
                 installScript(c);
                 List<Profile> ps = Profile.load(c);
@@ -86,13 +116,12 @@ final class Migrations {
                 for (Profile p : ps) ids.append(' ').append(p.n);
                 int from = schema(c);
                 for (int n = from + 1; n <= ROOTFS_SCHEMA; n++) {
-                    status = "Updating Linux… (step " + (n - from) + "/" + (ROOTFS_SCHEMA - from) + ": " + DESCRIPTIONS[n] + ")";
-                    Stages.changedPublic();
-                    String out = capture(Linux.sh(c, "sh /usr/local/lib/mobilecodex/migrate.sh root " + n + ids));
+                    say("Updating Linux… (step " + (n - from) + "/" + (ROOTFS_SCHEMA - from) + ": " + DESCRIPTIONS[n] + ")");
+                    String out = step("root step " + n, Linux.sh(c, "sh /usr/local/lib/mobilecodex/migrate.sh root " + n + ids));
                     if (!out.contains("MC_STEP_OK")) return fail(n, out);
                     if (perAccount(n)) {
                         for (Profile p : ps) {
-                            String uo = capture(Linux.shAs(c, p, "sh /usr/local/lib/mobilecodex/migrate.sh user " + n));
+                            String uo = step(p.user() + " step " + n, Linux.shAs(c, p, "sh /usr/local/lib/mobilecodex/migrate.sh user " + n));
                             if (!uo.contains("MC_STEP_OK")) return fail(n, p.user() + ": " + uo);
                         }
                     }
@@ -102,42 +131,45 @@ final class Migrations {
                 long v = appVersion(c);
                 long last = c.getSharedPreferences("mc", Context.MODE_PRIVATE).getLong("migratedAppVersion", -1);
                 if (v != last) {
-                    status = "Updating Linux… (checking accounts)";
-                    Stages.changedPublic();
-                    for (Profile p : ps) Profile.repair(c, p, true);
-                    if (Linux.strict) capture(Linux.sh(c, "sh /usr/local/lib/mobilecodex/migrate.sh root all")); // homes of every account on disk
-                    for (Profile p : ps) capture(Linux.shAs(c, p, "sh /usr/local/lib/mobilecodex/migrate.sh user 7"));
+                    // once per app version. Not forced: an account already repaired this session (e.g. the one being
+                    // opened right now) is skipped, so it never waits behind every other account's chown
+                    for (Profile p : ps) {
+                        say("Updating Linux… (checking " + p.user() + ")");
+                        long a = System.currentTimeMillis();
+                        String e = Profile.repair(c, p, false);
+                        logLine(p.user() + " ownership  (" + (System.currentTimeMillis() - a) + " ms)" + (e == null ? "" : "  " + e));
+                    }
+                    if (Linux.strict) step("root all homes", Linux.sh(c, "sh /usr/local/lib/mobilecodex/migrate.sh root all")); // homes of every account on disk
+                    for (Profile p : ps) step(p.user() + " folders", Linux.shAs(c, p, "sh /usr/local/lib/mobilecodex/migrate.sh user 7"));
                     c.getSharedPreferences("mc", Context.MODE_PRIVATE).edit().putLong("migratedAppVersion", v).apply();
                 }
                 // the code-mode host is best effort in step 8 (offline phones): keep trying until it is there
                 if (!new File(Linux.rootfs(c), "usr/local/bin/codex-code-mode-host").exists()) {
-                    status = "Updating Linux… (code mode host)";
-                    Stages.changedPublic();
-                    capture(Linux.sh(c, "sh /usr/local/lib/mobilecodex/migrate.sh host"));
+                    say("Updating Linux… (code mode host)");
+                    step("code mode host", Linux.sh(c, "sh /usr/local/lib/mobilecodex/migrate.sh host"));
                 }
                 // every launch (cheap, idempotent): mc-app + the AGENTS.md "you can open phone apps" block for EVERY
                 // account, including ones added after step 11 ran
-                capture(Linux.sh(c, "sh /usr/local/lib/mobilecodex/migrate.sh apps" + ids));
+                step("phone apps", Linux.sh(c, "sh /usr/local/lib/mobilecodex/migrate.sh apps" + ids));
                 PhoneApps.publish(c);
                 // APIPlan is best effort in step 12 (bun needs a download): keep trying until the read-only source is
                 // unpacked, and give every account (including ones added later) its own commands
                 // (`migrate.sh apiplan` is a one-line no-op when /opt/apiplan already holds this APK's exact source)
                 File root = Linux.rootfs(c);
                 if (!new File(root, "opt/apiplan.sha").exists()) {
-                    status = "Updating Linux… (APIPlan)";
-                    Stages.changedPublic();
+                    say("Updating Linux… (APIPlan)");
                 }
-                capture(Linux.sh(c, "sh /usr/local/lib/mobilecodex/migrate.sh apiplan"));
+                step("APIPlan source", Linux.sh(c, "sh /usr/local/lib/mobilecodex/migrate.sh apiplan"));
                 String apiplanSha = readTrim(new File(root, "opt/apiplan.sha"));
                 if (!apiplanSha.isEmpty()) {
                     for (Profile p : ps) {
                         if (apiplanSha.equals(readTrim(new File(p.hostHome(c), ".apiplan/.mc-source-sha")))) continue;
-                        status = "Updating Linux… (APIPlan for " + p.user() + ")";
-                        Stages.changedPublic();
-                        capture(Linux.shAs(c, p, "sh /usr/local/lib/mobilecodex/migrate.sh user 12"));
+                        say("Updating Linux… (APIPlan for " + p.user() + ")");
+                        step("APIPlan for " + p.user(), Linux.shAs(c, p, "sh /usr/local/lib/mobilecodex/migrate.sh user 12"));
                     }
                 }
                 status = "";
+                logLine("done");
                 return null;
             } finally {
                 running = false;
@@ -149,6 +181,7 @@ final class Migrations {
     private static String fail(int n, String out) {
         String l = lastLine(out.replace("MC_STEP_OK", ""));
         status = "Linux update step " + n + " (" + DESCRIPTIONS[n] + ") failed: " + (l.isEmpty() ? "unknown" : l) + " · will retry";
+        logLine("FAILED: " + status);
         return status;
     }
 

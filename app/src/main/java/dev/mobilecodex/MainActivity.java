@@ -923,6 +923,7 @@ public class MainActivity extends Activity implements CodexService.Listener, Sta
         sc.addView(sh);
         engineLine = text("", 12, DIM);
         engineLine.setPadding(0, dp(4), 0, 0);
+        engineLine.setOnClickListener(v -> showUpdateLog()); // live Linux update log: every step, its time and output
         sc.addView(engineLine);
         sessionsBox = new LinearLayout(this);
         sessionsBox.setOrientation(LinearLayout.VERTICAL);
@@ -1019,7 +1020,7 @@ public class MainActivity extends Activity implements CodexService.Listener, Sta
             if (t.setupError != null) line = CodexService.engineTag(def) + ": " + t.setupError;
         }
         if (line.isEmpty() && "appserver".equals(def) && s.fellBack) line = "App Server unavailable, new chats use Exec";
-        engineLine.setText(line);
+        engineLine.setText(Migrations.running ? line + "  ·  log ›" : line);
         engineLine.setVisibility(line.isEmpty() ? View.GONE : View.VISIBLE);
         updateHomeStatic();
         java.util.List<CodexService.Conv> open = s.visibleConvs();
@@ -1108,6 +1109,30 @@ public class MainActivity extends Activity implements CodexService.Listener, Sta
     }
 
     /** Settings: default engine, strict isolation, diagnostics. */
+    /** Live log of the Linux update (refreshes every second while open). Never blocks: read-only view of a buffer. */
+    private void showUpdateLog() {
+        TextView t = text("", 11, FG);
+        t.setTypeface(Typeface.MONOSPACE);
+        t.setTextIsSelectable(true);
+        t.setPadding(dp(16), dp(12), dp(16), dp(12));
+        android.widget.ScrollView sv = new android.widget.ScrollView(this);
+        sv.addView(t);
+        Runnable[] tick = new Runnable[1];
+        android.app.AlertDialog d = new android.app.AlertDialog.Builder(this)
+                .setTitle("Linux update")
+                .setView(sv)
+                .setPositiveButton("Close", null)
+                .create();
+        tick[0] = () -> {
+            String s = Migrations.log.toString();
+            t.setText(s.isEmpty() ? "No update has run since the app started." : s + (Migrations.running ? "\n… running" : ""));
+            sv.post(() -> sv.fullScroll(View.FOCUS_DOWN));
+            if (d.isShowing()) ui.postDelayed(tick[0], 1000);
+        };
+        d.setOnShowListener(x -> tick[0].run());
+        d.show();
+    }
+
     private void showSettings() {
         String[] items = {
                 "Default engine for new conversations: " + CodexService.engineTag(Prefs.engine(this)),

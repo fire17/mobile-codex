@@ -250,6 +250,7 @@ final class Profile {
 
     private static final java.util.Set<Integer> repaired = java.util.concurrent.ConcurrentHashMap.newKeySet();
     static final java.util.Map<Integer, String> repairError = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.Map<Integer, Object> repairLocks = new java.util.concurrent.ConcurrentHashMap<>();
 
     /**
      * Strict isolation only. Blocking; once per account per app process (force = again, for diagnostics).
@@ -262,7 +263,9 @@ final class Profile {
     static String repair(Context c, Profile p, boolean force) {
         if (p == null || !Linux.strict) return null;
         if (!force && repaired.contains(p.n)) return repairError.get(p.n);
-        synchronized (Profile.class) {
+        // one lock PER ACCOUNT: repairing codex2 (e.g. the post-update check) must never make codex1 wait.
+        // A repair only touches its own home (+ /root/.codex leftovers for codex1, + the idempotent /home record).
+        synchronized (repairLocks.computeIfAbsent(p.n, k -> new Object())) {
             if (!force && repaired.contains(p.n)) return repairError.get(p.n);
             File home = p.hostHome(c);
             if (home.isDirectory()) dropRootMeta(home);
