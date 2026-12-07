@@ -123,6 +123,8 @@ c=$(code /v1/models); [ "$c" = 401 ] && echo 'AP_KEYS_KEYLESS PASS keyless refus
 kill $SP 2>/dev/null; echo AP_SERVE_DONE
 SH
 chmod 644 "$ROOT/tmp/ap-serve-check.sh"
-SV=$(pr 1 'sh /tmp/ap-serve-check.sh' 2>&1); echo "$SV" | grep -E '^AP_|^\[' | head -20
-echo "$SV" | grep -q AP_SERVE_DONE || { echo 'AP_SERVE_CHECK FAIL'; echo "$SV" | tail -10; exit 1; }
+# capture without letting set -e/pipefail end the script before the evidence is printed
+SV=$(pr 1 'sh /tmp/ap-serve-check.sh' 2>&1) || true
+printf '%s\n' "$SV" | tail -25
+case "$SV" in *AP_SERVE_DONE*) ;; *) echo 'AP_SERVE_CHECK FAIL (output above)'; exit 1 ;; esac
 echo 'AP_COMPLETE PASS: exact candidate, two synthetic accounts, no real inference, no final APK'
