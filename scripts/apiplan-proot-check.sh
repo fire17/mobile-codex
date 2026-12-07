@@ -99,19 +99,30 @@ echo 'AP_CROSS_LOG PASS codex2 cannot read codex1 install log'
 [ "$(source_fingerprint)" = "$SOURCE_BEFORE" ] || { echo 'AP_SOURCE_UNCHANGED FAIL after user 12'; exit 1; }
 # The app's Start button: serve with the account's own --key-file key (as codex1, loopback). Then the APIPlan owner's
 # check: after `keys new`, the owner key still works and a keyless caller is refused. No inference: /health + /v1/models.
-pr 1 'K="$HOME/.apiplan/serve.key"; head -c 24 /dev/urandom | od -An -tx1 | tr -d " \n" > "$K"; chmod 600 "$K"; export APIPLAN_HOME="$HOME/.apiplan" APIPLAN_BIN="$HOME/.local/bin" APIPLAN_CODEX_AUTH="$CODEX_HOME/auth.json" NO_COLOR=1; nohup apiplan serve --port 8787 --key-file "$K" >"$HOME/.tmp/serve.log" 2>&1 & echo $! > "$HOME/.tmp/serve.pid"'
-code() { pr 1 "python3 -I -c 'import sys,urllib.request as u
-r=u.Request(\"http://127.0.0.1:8787\"+sys.argv[1])
-k=sys.argv[2] if len(sys.argv)>2 else \"\"
-k and r.add_header(\"Authorization\",\"Bearer \"+k)
+# One guest session for all of it: proot runs with --kill-on-exit, so a server started in one `pr` call dies when it returns.
+cat > "$ROOT/tmp/ap-serve-check.sh" <<'SH'
+set -u
+export APIPLAN_HOME="$HOME/.apiplan" APIPLAN_BIN="$HOME/.local/bin" APIPLAN_CODEX_AUTH="$CODEX_HOME/auth.json" NO_COLOR=1
+unset APIPLAN_OLLAMA APIPLAN_KIMI_HOME KIMI_CODE_HOME APIPLAN_KIMI_AUTH APIPLAN_KIMI_POOL_DIR
+K="$HOME/.apiplan/serve.key"; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$K"; chmod 600 "$K"
+apiplan serve --port 8787 --key-file "$K" > "$HOME/.tmp/serve.log" 2>&1 &
+SP=$!
+code() { python3 -I -c 'import sys,urllib.request as u
+r=u.Request("http://127.0.0.1:8787"+sys.argv[1])
+k=sys.argv[2] if len(sys.argv)>2 else ""
+k and r.add_header("Authorization","Bearer "+k)
 try: print(u.urlopen(r,timeout=5).status)
-except Exception as e: print(getattr(e,\"code\",0))' $1 ${2:-}" 2>/dev/null | tail -1; }
-KEY=$(cat "$ROOT/home/codex1/.apiplan/serve.key")
-for i in $(seq 1 60); do [ "$(code /health)" = 200 ] && break; sleep 1; done
-[ "$(code /health)" = 200 ] && echo "AP_SERVE PASS /health 200 (after ${i}s)" || { echo "AP_SERVE FAIL"; tail -5 "$ROOT/home/codex1/.tmp/serve.log"; exit 1; }
-[ "$(code /v1/models "$KEY")" = 200 ] && echo 'AP_SERVE_KEY PASS owner key /v1/models 200' || { echo 'AP_SERVE_KEY FAIL'; exit 1; }
-pr 1 'export APIPLAN_HOME="$HOME/.apiplan" APIPLAN_BIN="$HOME/.local/bin" NO_COLOR=1; apiplan keys new ci-subkey >/dev/null 2>&1; echo done' | tail -1
-[ "$(code /v1/models "$KEY")" = 200 ] && echo 'AP_KEYS_OWNER PASS owner key still 200 after keys new' || { echo 'AP_KEYS_OWNER FAIL'; exit 1; }
-c=$(code /v1/models); [ "$c" = 401 ] && echo 'AP_KEYS_KEYLESS PASS keyless refused 401 after keys new' || { echo "AP_KEYS_KEYLESS FAIL got $c"; exit 1; }
-pr 1 'kill $(cat "$HOME/.tmp/serve.pid") 2>/dev/null; echo stopped' | tail -1
+except Exception as e: print(getattr(e,"code",0))' "$@"; }
+KEY=$(cat "$K"); i=0
+while [ $i -lt 90 ]; do [ "$(code /health)" = 200 ] && break; i=$((i+1)); sleep 1; done
+if [ "$(code /health)" = 200 ]; then echo "AP_SERVE PASS /health 200 (after ${i}s)"; else echo "AP_SERVE FAIL"; tail -8 "$HOME/.tmp/serve.log"; kill $SP; exit 1; fi
+c=$(code /v1/models "$KEY"); [ "$c" = 200 ] && echo 'AP_SERVE_KEY PASS owner key /v1/models 200' || { echo "AP_SERVE_KEY FAIL got $c"; kill $SP; exit 1; }
+apiplan keys new ci-subkey > /dev/null 2>&1
+c=$(code /v1/models "$KEY"); [ "$c" = 200 ] && echo 'AP_KEYS_OWNER PASS owner key still 200 after keys new' || { echo "AP_KEYS_OWNER FAIL got $c"; kill $SP; exit 1; }
+c=$(code /v1/models); [ "$c" = 401 ] && echo 'AP_KEYS_KEYLESS PASS keyless refused 401 after keys new' || { echo "AP_KEYS_KEYLESS FAIL got $c"; kill $SP; exit 1; }
+kill $SP 2>/dev/null; echo AP_SERVE_DONE
+SH
+chmod 644 "$ROOT/tmp/ap-serve-check.sh"
+SV=$(pr 1 'sh /tmp/ap-serve-check.sh' 2>&1); echo "$SV" | grep -E '^AP_|^\[' | head -20
+echo "$SV" | grep -q AP_SERVE_DONE || { echo 'AP_SERVE_CHECK FAIL'; echo "$SV" | tail -10; exit 1; }
 echo 'AP_COMPLETE PASS: exact candidate, two synthetic accounts, no real inference, no final APK'
