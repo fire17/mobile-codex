@@ -105,7 +105,7 @@ r=u.Request(\"http://127.0.0.1:8787\"+sys.argv[1])
 k=sys.argv[2] if len(sys.argv)>2 else \"\"
 k and r.add_header(\"Authorization\",\"Bearer \"+k)
 try: print(u.urlopen(r,timeout=5).status)
-except Exception as e: print(getattr(e,\"code\",0))' $1 $2" 2>/dev/null | tail -1; }
+except Exception as e: print(getattr(e,\"code\",0))' $1 ${2:-}" 2>/dev/null | tail -1; }
 KEY=$(cat "$ROOT/home/codex1/.apiplan/serve.key")
 for i in $(seq 1 60); do [ "$(code /health)" = 200 ] && break; sleep 1; done
 [ "$(code /health)" = 200 ] && echo "AP_SERVE PASS /health 200 (after ${i}s)" || { echo "AP_SERVE FAIL"; tail -5 "$ROOT/home/codex1/.tmp/serve.log"; exit 1; }
