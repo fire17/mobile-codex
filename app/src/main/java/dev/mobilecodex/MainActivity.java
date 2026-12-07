@@ -876,6 +876,28 @@ public class MainActivity extends Activity implements CodexService.Listener, Sta
         card.addView(homeUpdated);
         root.addView(card);
 
+        // APIPlan card: this account's local OpenAI/Anthropic-compatible server, its logins, all apiplan commands
+        LinearLayout ap = new LinearLayout(this);
+        ap.setOrientation(LinearLayout.HORIZONTAL);
+        ap.setGravity(Gravity.CENTER_VERTICAL);
+        ap.setBackground(round(BUBBLE_AI, dp(18)));
+        ap.setPadding(dp(18), dp(14), dp(18), dp(14));
+        LinearLayout apc = new LinearLayout(this);
+        apc.setOrientation(LinearLayout.VERTICAL);
+        TextView apt = text("APIPlan", 16, FG);
+        apt.setTypeface(Typeface.DEFAULT_BOLD);
+        apc.addView(apt);
+        // static on purpose: the home view is built once and cached, so live state lives on the APIPlan screen
+        TextView aps = text("Server, accounts, models and commands", 12, DIM);
+        aps.setPadding(0, dp(3), 0, 0);
+        apc.addView(aps);
+        ap.addView(apc, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ap.addView(text("›", 24, DIM));
+        ap.setOnClickListener(v -> ApiPlanActivity.show(this, cur.n));
+        LinearLayout.LayoutParams apl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        apl.topMargin = dp(12);
+        root.addView(ap, apl);
+
         // conversations card
         LinearLayout sc = new LinearLayout(this);
         sc.setOrientation(LinearLayout.VERTICAL);
