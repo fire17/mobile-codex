@@ -169,6 +169,25 @@ final class ApiPlan {
         if (a.equals("keys usage") || a.equals("keys usage --json") || a.equals("people") || a.equals("people list")
                 || a.equals("people list --json")) return a;
         if (a.matches("people children " + ID + " --json")) return a;
+        // GREEN (APIPlan owner, tree 59caaa9d): local reads, no network, no spend, no token printed
+        String J = "( --json)?";
+        String SINCE = "( --since [0-9]{1,4}[mhd])?";
+        if (a.matches("roster( omp| promos)?")) return a;                       // never --apply (rewrites a file)
+        if (a.matches("live-models" + J)) return a;
+        if (a.matches("pool" + J + "( --archived)?")) return a;
+        if (a.matches("policy (check|show)" + J)) return a;
+        if (a.matches("fallback (show" + J + "|pending)")) return a;
+        if (a.matches("subpools audit" + SINCE + J) || a.matches("subpools blast " + ID + J)) return a;
+        if (a.matches("view list" + J) || a.matches("minters list" + J)) return a;
+        if (a.matches("keys list" + J) || a.matches("keys usage" + SINCE + "( --by (model|day|key))?" + J)) return a;
+        if (a.matches("usage --by-person( --children)?" + SINCE + J)) return a;
+        if (a.matches("usage --app " + ID + "( --by-key)?" + SINCE + J)) return a;
+        if (a.matches("kimi status" + J)) return a;
+        if (a.equals("--version") || a.equals("-V")) return a;
+        // YELLOW: one read-only network call, no spend. openai only (bare usage can spend on Anthropic)
+        if (a.matches("voices")) return a;
+        if (a.matches("usage --account --provider openai( --warn [0-9]{1,3})?" + J)) return a;
+        if (a.equals("media")) return a;
         return null;
     }
 

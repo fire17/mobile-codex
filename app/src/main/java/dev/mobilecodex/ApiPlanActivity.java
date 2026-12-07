@@ -90,6 +90,7 @@ public class ApiPlanActivity extends Activity {
         col.addView(testCard());
         col.addView(accountsCard());
         col.addView(doctorCard());
+        col.addView(overviewCard());
         col.addView(keysCard());
         col.addView(peopleCard());
         col.addView(commandsCard());
@@ -238,6 +239,29 @@ public class ApiPlanActivity extends Activity {
         lp.topMargin = dp(8);
         e.setLayoutParams(lp);
         return e;
+    }
+
+    // ------------------------------------------------------------ overview (read-only views, APIPlan owner GREEN/YELLOW)
+
+    private LinearLayout overviewCard() {
+        LinearLayout card = card("Overview", null);
+        TextView note = Ui.text(this, "Pools, policy, fallback, isolation and usage. All read-only: nothing here changes "
+                + "APIPlan or spends anything.", 12, Ui.DIM);
+        note.setPadding(0, dp(6), 0, 0);
+        card.addView(note);
+        card.addView(chipRow(new String[][]{{"Pool", "pool"}, {"Policy", "policy show"}, {"Policy check", "policy check"},
+                {"Fallback", "fallback show"}, {"Pending", "fallback pending"}}, false));
+        card.addView(chipRow(new String[][]{{"Isolation audit", "subpools audit --since 7d"}, {"Blast radius…", "subpools blast %person"},
+                {"View links", "view list"}, {"Minters", "minters list"}}, false));
+        card.addView(chipRow(new String[][]{{"Usage by person", "usage --by-person --since 7d"}, {"Usage by key", "keys usage --since 7d --by key"},
+                {"Usage by model", "keys usage --since 7d --by model"}, {"Usage by day", "keys usage --since 7d --by day"}}, false));
+        card.addView(chipRow(new String[][]{{"Promos", "roster promos"}, {"Roster", "roster omp"}, {"Live models", "live-models"},
+                {"Version", "--version"}}, false));
+        TextView net = Ui.text(this, "These two ask ChatGPT once (read-only, free):", 12, Ui.DIM);
+        net.setPadding(0, dp(10), 0, 0);
+        card.addView(net);
+        card.addView(chipRow(new String[][]{{"Voices", "voices"}, {"Plan limits", "usage --account --provider openai"}}, false));
+        return card;
     }
 
     // ------------------------------------------------------------ keys + people (writes only after a confirm)
@@ -600,10 +624,12 @@ public class ApiPlanActivity extends Activity {
         if (busy) { Ui.toast(this, "Still running the last command"); return; }
         String ok = ApiPlan.allowed(args);
         if (ok == null) {
-            showOutput("apiplan " + args, "Not available from the app: only read-only commands run here "
-                    + "(status, models, commands, usage --provider openai, keys list, doctor, sync, path, help, "
-                    + "models --refresh --provider openai). "
-                    + "The server: use Start above. Anything else: the terminal.");
+            showOutput("apiplan " + args, "Not available from the app. Read-only views run here: status, models, "
+                    + "commands, doctor, pool, policy show|check, fallback show|pending, subpools audit|blast, "
+                    + "view list, minters list, roster, live-models, voices, keys list|usage, people list, "
+                    + "usage --by-person | --app | --provider openai | --account --provider openai, path, help. "
+                    + "Changes: the amber chips (they ask first). The server: use Start above. "
+                    + "Anything else (talk, hotswap, install, account, route…): the terminal.");
             return;
         }
         busy = true;
