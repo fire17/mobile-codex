@@ -261,6 +261,16 @@ public class ApiPlanActivity extends Activity {
         net.setPadding(0, dp(10), 0, 0);
         card.addView(net);
         card.addView(chipRow(new String[][]{{"Voices", "voices"}, {"Plan limits", "usage --account --provider openai"}}, false));
+        TextView chg = Ui.text(this, "Changes (amber, each asks first). A view link is shown once: copy it then.", 12, Ui.DIM);
+        chg.setPadding(0, dp(12), 0, 0);
+        card.addView(chg);
+        card.addView(chipRow(new String[][]{{"View link for…", "view mint %person --ttl 30d --print"},
+                {"Owner view link", "view mint --owner --label %label --ttl 30d --print"},
+                {"Revoke view link", "view revoke %id"}, {"Revoke minter", "minters revoke %id"}}, true));
+        card.addView(chipRow(new String[][]{{"Fallback mode", "fallback mode %mode"}, {"Fallback model", "fallback model %model"},
+                {"Approve fallback", "fallback approve %person"}, {"Revoke fallback", "fallback revoke %person"},
+                {"Exempt", "fallback exempt %id"}}, true));
+        card.addView(chipRow(new String[][]{{"Voice check (1 real call)", "live-check"}}, true));
         return card;
     }
 
@@ -278,7 +288,7 @@ public class ApiPlanActivity extends Activity {
         return card;
     }
 
-    private TextView peopleState;
+    private TextView peopleState, createPolicy;
     private HorizontalScrollView peopleWrites;
     private boolean peopleReady;
 
@@ -290,6 +300,13 @@ public class ApiPlanActivity extends Activity {
         peopleState = Ui.text(this, "…", 12, Ui.DIM);
         peopleState.setPadding(0, dp(6), 0, 0);
         card.addView(peopleState);
+        createPolicy = Ui.chip(this, "Create policy");
+        createPolicy.setTextColor(Ui.AMBER);
+        createPolicy.setVisibility(View.GONE);
+        createPolicy.setOnClickListener(v -> confirmCreatePolicy());
+        LinearLayout.LayoutParams cpl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cpl.topMargin = dp(8);
+        card.addView(createPolicy, cpl);
         card.addView(chipRow(new String[][]{{"List", "people list"}, {"Unmapped", "people list --unmapped"},
                 {"Sub-keys of…", "people children %person --json"}}, false));
         peopleWrites = chipRow(new String[][]{{"Exposure", "people exposure %person %level"}, {"Pin pool", "people pin %person %provider %subpool"},
@@ -311,11 +328,39 @@ public class ApiPlanActivity extends Activity {
         } else {
             peopleState.setText(count == 0
                     ? "No people policy yet: every key is its own person, so there is nobody to edit. "
-                      + "Exposure, pool pins and sub-key switches work once a policy lists people."
+                      + "Create policy adds a minimal one (just you, nothing enforced); then these edits work."
                     : "Could not read people (is APIPlan installed?)");
             peopleState.setTextColor(Ui.AMBER);
         }
+        createPolicy.setVisibility(count == 0 ? View.VISIBLE : View.GONE);
         peopleWrites.setAlpha(peopleReady ? 1f : 0.4f);
+    }
+
+    private void confirmCreatePolicy() {
+        Profile p = profile();
+        if (p == null || busy) return;
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Create policy?")
+                .setMessage("Writes a minimal people policy for " + p.user() + ": one person (you, as the owner of "
+                        + "this account's server key), mode off, so nothing is enforced and nothing changes for "
+                        + "requests. Only if there is no policy yet; an existing one is never touched.")
+                .setPositiveButton("Create", (d, w) -> {
+                    busy = true;
+                    showOutput("Create policy", "…");
+                    new Thread(() -> {
+                        String out = ApiPlan.createPolicy(this, p);
+                        ui.post(() -> {
+                            busy = false;
+                            if (isFinishing()) return;
+                            // "fences missing" is expected on a phone (no owner/work fence file): it is info, not a fault
+                            showOutput("Create policy", (out.isEmpty() ? "(no output)" : out)
+                                    + (out.contains("fences") ? "\n\n(fences missing is expected on a phone: info only)" : ""));
+                            refreshAll();
+                        });
+                    }, "apiplan-create-policy").start();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     /** A scrollable row of chips. Placeholders (%id, %label, …) are asked for first; write=true asks to confirm. */
@@ -375,6 +420,8 @@ public class ApiPlanActivity extends Activity {
             case "level": return "none, view or alerts";
             case "provider": return "openai or anthropic";
             case "subpool": return "subpool name";
+            case "mode": return "off, approval, remember or auto";
+            case "model": return "model id, e.g. gpt-5.5";
             default: return nm;
         }
     }

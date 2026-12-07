@@ -210,7 +210,52 @@ final class ApiPlan {
         if (a.matches("people exposure " + ID + " (none|view|alerts)")) return a;
         if (a.matches("people pin " + ID + " (anthropic|openai) " + ID)) return a;
         if (a.matches("people children " + ID + " --(enable|disable)")) return a;
+        // Tami ✅ AC339784 (gap1:confirm2, 2026-12-07): the CONFIRM group. Links/secrets are printed once, never
+        // written to a file path from the app (no --out, no --base).
+        String TTL = "( --ttl [0-9]{1,4}[mhdw])?";
+        if (a.matches("view mint " + ID + TTL + " --print")) return a;
+        if (a.matches("view mint --owner --label " + ID + TTL + " --print")) return a;
+        if (a.matches("view revoke " + ID) || a.matches("minters revoke " + ID)) return a;
+        if (a.matches("fallback mode (off|approval|remember|auto)( --person " + ID + ")?")) return a;
+        if (a.matches("fallback model " + ID)) return a;
+        if (a.matches("fallback approve " + ID + "( --remember)?") || a.matches("fallback revoke " + ID)) return a;
+        if (a.matches("fallback exempt " + ID + "( --remove)?")) return a;
+        // live-check: ONE real voice synthesis on the plan (spends a little). Words only, no file output.
+        if (a.matches("live-check( --live-model " + ID + ")?( --voice [a-z]{1,20})?")) return a;
         return null;
+    }
+
+    /** policy.json the app may create (APIPlan owner's tested minimum, tree 59caaa9d): mode off = nothing enforced,
+     *  the owner is the holder of the --key-file key ("legacy"). Written only when absent, never over a file. */
+    static final String MIN_POLICY = "{ \"v\": 1, \"mode\": \"off\", \"enforce\": {}, \"default_subpool\": \"shared\",\n"
+            + "  \"subpools\": { \"openai\": { \"shared\": { \"kind\": \"shared\" } } },\n"
+            + "  \"people\": { \"owner\": { \"kind\": \"owner\", \"keys\": [{ \"id\": \"legacy\" }] } } }\n";
+
+    /** Shell that creates $APIPLAN_HOME/private/policy.json (dir 0700, file 0600) only if it does not exist. */
+    static String createPolicyShell() {
+        String b64 = android.util.Base64.encodeToString(MIN_POLICY.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                android.util.Base64.NO_WRAP);
+        return PRE + "d=\"$APIPLAN_HOME/private\"; f=\"$d/policy.json\"; "
+                + "if [ -e \"$f\" ]; then echo \"policy.json already exists: left as it is\"; exit 3; fi; "
+                + "umask 077; mkdir -p \"$d\" && chmod 700 \"$d\" && "
+                + "printf '%s' '" + b64 + "' | base64 -d > \"$f.tmp\" && chmod 600 \"$f.tmp\" && "
+                + "mv -n \"$f.tmp\" \"$f\" && [ ! -e \"$f.tmp\" ] && echo created \"$f\" && apiplan policy check";
+    }
+
+    static String createPolicy(Context c, Profile p) {
+        StringBuffer out = new StringBuffer();
+        try {
+            Process pr = Linux.shAs(c, p, createPolicyShell() + " </dev/null", ENV).start();
+            pr.getOutputStream().close();
+            Thread t = new Thread(() -> drain(pr, out), "apiplan-policy");
+            t.setDaemon(true);
+            t.start();
+            t.join(60000L);
+            if (alive(pr)) { pr.destroy(); out.append("\n(stopped after 60 s)"); }
+        } catch (Exception e) {
+            out.append(e.getMessage());
+        }
+        return Linux.stripAnsi(out.toString()).trim();
     }
 
     /** `apiplan <args>` as p, plain text (no colors), at most ~64 KB, killed after timeoutSec. Off the UI thread. */
@@ -243,7 +288,7 @@ final class ApiPlan {
     }
 
     /** Same per-account state dirs as migrate.sh step 12, explicit on every run. */
-    private static final String PRE = "export APIPLAN_HOME=\"$HOME/.apiplan\" APIPLAN_BIN=\"$HOME/.local/bin\" APIPLAN_CODEX_AUTH=\"${CODEX_HOME:-$HOME/.codex}/auth.json\"; unset APIPLAN_OLLAMA APIPLAN_KIMI_HOME KIMI_CODE_HOME APIPLAN_KIMI_AUTH APIPLAN_KIMI_POOL_DIR APIPLAN_ALERT_CMD; ";
+    private static final String PRE = "export APIPLAN_HOME=\"$HOME/.apiplan\" APIPLAN_BIN=\"$HOME/.local/bin\" APIPLAN_CODEX_AUTH=\"${CODEX_HOME:-$HOME/.codex}/auth.json\"; unset APIPLAN_OLLAMA APIPLAN_KIMI_HOME KIMI_CODE_HOME APIPLAN_KIMI_AUTH APIPLAN_KIMI_POOL_DIR APIPLAN_ALERT_CMD APIPLAN_PRIVATE_DIR APIPLAN_PUBLIC_URL; ";
 
     static final String[] ENV = {"NO_COLOR=1", "APIPLAN_NO_BUN=1", "BUN_RUNTIME_TRANSPILER_CACHE_PATH=0"};
 
