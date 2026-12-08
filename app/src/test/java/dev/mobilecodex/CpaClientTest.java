@@ -744,4 +744,127 @@ public class CpaClientTest {
         try { new CpaClient(18318, GEN, ID, "CPA_SYNTHETIC\r\nInjected", new Gate()); fail(); }
         catch (IllegalArgumentException e) { assertEquals("CPA_BAD_KEY", e.getMessage()); }
     }
+
+    private static boolean isCodexPut(RecordedRequest r) { return "/v8/management/config/api-keys/codex".equals(r.getPath()); }
+    @Test public void providerGroupsReadEditAndExactEtagFamilyPutRoundTrip() throws Exception {
+        try (Fixture f = new Fixture()) {
+            String config = providerConfig();
+            AtomicReference<String> submitted = new AtomicReference<>();
+            f.handler = r -> {
+                assertEquals("Bearer " + KEY, r.getHeader("Authorization"));
+                if (isConfig(r)) { assertEquals("GET", r.getMethod()); return resp(200, config, ETAG); }
+                assertEquals("PUT", r.getMethod()); assertTrue(isCodexPut(r));
+                assertEquals(ETAG, r.getHeader("If-Match")); assertTrue(r.getHeader("Content-Type").startsWith("application/json"));
+                submitted.set(body(r)); return resp(200, ACK, NEXT);
+            };
+            CpaClient c = f.client(new Gate()); assertTrue(c.explicitRetry());
+            CpaClient.Reply read = c.readProviderGroups(CpaProviderRules.Family.CODEX, null);
+            assertTrue(read.ok()); assertEquals(ETAG, read.etag); assertNotNull(read.groups); assertNull(read.providers);
+            assertEquals(CpaProviderRules.Family.CODEX, read.groups.family); assertEquals(1, read.groups.groups); assertEquals(1, read.groups.keyEntries);
+            assertEquals(1, f.requests.get()); assertEquals(0, f.puts.get());
+            JSONArray draft = read.groups.export();
+            draft.getJSONObject(0).getJSONArray("keys").put(new org.json.JSONObject().put("api-key", "CPA_SYNTHETIC_ADDED_KEY"));
+            assertEquals(1, read.groups.export().getJSONObject(0).getJSONArray("keys").length()); // export is an independent copy
+            CpaProviderGroups edited = CpaProviderGroups.fromDraft(CpaProviderRules.Family.CODEX, draft);
+            draft.put(new org.json.JSONObject().put("keys", new JSONArray())); // later caller edits cannot leak into the snapshot
+            assertEquals(1, edited.groups); assertEquals(2, edited.keyEntries);
+            CpaClient.Reply write = c.replaceProviderGroups(edited, read.etag, null);
+            assertEquals(CpaClient.Reason.PERSISTED_RUNTIME_UNVERIFIED, write.reason); assertTrue(write.persisted); assertFalse(write.ambiguous);
+            assertEquals(NEXT, write.etag); assertNull(write.groups);
+            JSONArray sent = new JSONArray(submitted.get());
+            assertEquals(1, sent.length()); assertEquals(2, sent.getJSONObject(0).getJSONArray("keys").length());
+            assertEquals("CPA_SYNTHETIC_PROVIDER_NAME", sent.getJSONObject(0).getString("name")); // unknown/other fields preserved
+            assertEquals(1, f.puts.get()); assertEquals(1, f.config.get());
+            String rendered = read + " " + read.groups + " " + edited + " " + write;
+            for (String value : Arrays.asList("CPA_SYNTHETIC", "synthetic.invalid", "api-key")) assertFalse(rendered.contains(value));
+        }
+    }
+    @Test public void providerGroupsMissingOrUnsafeEtagAndNullInputsDispatchZero() throws Exception {
+        try (Fixture f = new Fixture()) {
+            CpaClient c = f.client(new Gate());
+            CpaProviderGroups empty = CpaProviderGroups.fromDraft(CpaProviderRules.Family.CLAUDE, new JSONArray());
+            for (String etag : Arrays.asList(null, "", " ", "*", "W/" + ETAG, "CPA_SYNTHETIC_TAG", ETAG + ", " + NEXT))
+                assertEquals(CpaClient.Reason.BAD_INPUT, c.replaceProviderGroups(empty, etag, null).reason);
+            assertEquals(CpaClient.Reason.BAD_INPUT, c.replaceProviderGroups(null, ETAG, null).reason);
+            assertEquals(CpaClient.Reason.BAD_INPUT, c.readProviderGroups(null, null).reason);
+            assertEquals(0, f.requests.get());
+        }
+    }
+    @Test public void providerGroupsStale412KeepsCurrentEtagAndNeverReplays() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.handler = r -> isConfig(r) ? resp(200, providerConfig(), ETAG)
+                    : resp(412, "{\"error\":\"precondition_failed\",\"details\":\"CPA_SYNTHETIC_SECRET\"}", NEXT);
+            CpaClient c = f.client(new Gate()); assertTrue(c.explicitRetry());
+            CpaClient.Reply read = c.readProviderGroups(CpaProviderRules.Family.CODEX, null);
+            CpaClient.Reply r = c.replaceProviderGroups(read.groups, read.etag, null);
+            assertEquals(412, r.status); assertEquals(CpaClient.Reason.PRECONDITION_FAILED, r.reason); assertEquals(NEXT, r.etag);
+            assertFalse(r.persisted); assertFalse(r.ambiguous); assertEquals(1, f.puts.get()); assertFalse(r.toString().contains("CPA_SYNTHETIC"));
+        }
+    }
+    @Test public void providerGroupsValidationErrorsAreTypedAndNotAmbiguous() throws Exception {
+        String[][] cases = {{"400", "invalid_config", "INVALID_CONFIG"}, {"400", "read_only_field", "READ_ONLY_FIELD"},
+                {"422", "invalid_config", "INVALID_CONFIG"}, {"409", "config_changed", "CONFIG_CHANGED"}};
+        for (String[] k : cases) try (Fixture f = new Fixture()) {
+            f.handler = r -> isConfig(r) ? resp(200, providerConfig(), ETAG)
+                    : resp(Integer.parseInt(k[0]), "{\"error\":\"" + k[1] + "\",\"message\":\"CPA_SYNTHETIC_DETAIL\"}", NEXT);
+            CpaClient c = f.client(new Gate()); assertTrue(c.explicitRetry());
+            CpaClient.Reply read = c.readProviderGroups(CpaProviderRules.Family.CODEX, null);
+            CpaClient.Reply r = c.replaceProviderGroups(read.groups, read.etag, null);
+            assertEquals(CpaClient.Reason.valueOf(k[2]), r.reason); assertFalse(r.persisted); assertFalse(r.ambiguous);
+            assertEquals(1, f.puts.get());
+        }
+    }
+    @Test public void providerGroupsDroppedOrUnverifiableWriteIsAmbiguousAndNotReplayed() throws Exception {
+        for (String kind : Arrays.asList("drop", "bad-ack", "no-etag", "redirect")) try (Fixture f = new Fixture()) {
+            f.handler = r -> {
+                if (isConfig(r)) return resp(200, providerConfig(), ETAG);
+                body(r);
+                if (kind.equals("drop")) return drop();
+                if (kind.equals("bad-ack")) return resp(200, "{\"status\":\"ok\",\"config-version\":7}", NEXT);
+                if (kind.equals("no-etag")) return resp(200, ACK, null);
+                return resp(307, "{}", null).setHeader("Location", "http://127.0.0.1:1/CPA_SYNTHETIC_SINK");
+            };
+            CpaClient c = f.client(new Gate()); assertTrue(c.explicitRetry());
+            CpaClient.Reply read = c.readProviderGroups(CpaProviderRules.Family.CODEX, null);
+            CpaClient.Reply r = c.replaceProviderGroups(read.groups, read.etag, null);
+            assertEquals(kind, CpaClient.Reason.AMBIGUOUS_WRITE, r.reason); assertTrue(r.ambiguous); assertFalse(r.persisted);
+            assertEquals(1, f.puts.get());
+        }
+    }
+    @Test public void providerGroupsReadRejectsMalformedFamilyAndTreatsAbsentAsEmpty() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.handler = r -> resp(200, providerConfig(), ETAG);
+            CpaClient c = f.client(new Gate()); assertTrue(c.explicitRetry());
+            CpaClient.Reply absent = c.readProviderGroups(CpaProviderRules.Family.VERTEX, null);
+            assertTrue(absent.ok()); assertEquals(0, absent.groups.groups); assertEquals(0, absent.groups.export().length());
+            f.handler = r -> resp(200, new org.json.JSONObject(CONFIG).put("api-keys", new org.json.JSONObject()
+                    .put("codex", new JSONArray().put(new org.json.JSONObject().put("keys", "CPA_SYNTHETIC_BAD")))).toString(), ETAG);
+            CpaClient.Reply bad = c.readProviderGroups(CpaProviderRules.Family.CODEX, null);
+            assertEquals(CpaClient.Reason.MALFORMED, bad.reason); assertNull(bad.groups); assertNull(bad.etag);
+            f.handler = r -> resp(200, new org.json.JSONObject(CONFIG).put("api-keys", new org.json.JSONObject()
+                    .put("CPA_SYNTHETIC_UNKNOWN", new JSONArray())).toString(), ETAG);
+            assertEquals(CpaClient.Reason.MALFORMED, c.readProviderGroups(CpaProviderRules.Family.CODEX, null).reason);
+            assertEquals(0, f.puts.get());
+        }
+    }
+    @Test public void providerGroupsDraftValidationRejectsBadShapesWithoutLeakingValues() {
+        Object[] bad = {new JSONArray().put("CPA_SYNTHETIC_STRING_GROUP"),
+                new JSONArray().put(new org.json.JSONObject().put("name", "CPA_SYNTHETIC_NO_KEYS")),
+                new JSONArray().put(new org.json.JSONObject().put("keys", new JSONArray().put("CPA_SYNTHETIC_RAW_KEY")))};
+        for (Object value : bad) {
+            try { CpaProviderGroups.fromDraft(CpaProviderRules.Family.CODEX, (JSONArray) value); fail(); }
+            catch (CpaProviderOverview.Failure e) {
+                assertEquals(CpaProviderOverview.Reason.MALFORMED, e.reason); assertFalse(e.toString().contains("CPA_SYNTHETIC"));
+            }
+        }
+        try { CpaProviderGroups.fromDraft(null, new JSONArray()); fail(); }
+        catch (CpaProviderOverview.Failure e) { assertEquals(CpaProviderOverview.Reason.MALFORMED, e.reason); }
+        JSONArray tooMany = new JSONArray();
+        for (int i = 0; i <= CpaProviderOverview.MAX_GROUPS; i++) tooMany.put(new org.json.JSONObject().put("keys", new JSONArray()));
+        try { CpaProviderGroups.fromDraft(CpaProviderRules.Family.CODEX, tooMany); fail(); }
+        catch (CpaProviderOverview.Failure e) { assertEquals(CpaProviderOverview.Reason.TOO_LARGE, e.reason); }
+        for (CpaProviderRules.Family family : CpaProviderRules.Family.values())
+            assertFalse(CpaProviderOverview.configSection(family).isEmpty());
+        assertEquals("openai-compatibility", CpaProviderOverview.configSection(CpaProviderRules.Family.OPENAI));
+    }
 }

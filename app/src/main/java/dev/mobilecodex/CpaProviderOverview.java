@@ -37,6 +37,11 @@ final class CpaProviderOverview {
     private static final String[] SECTIONS = {
             "codex", "openai-compatibility", "claude", "gemini", "interactions", "vertex", "xai", "meta"
     };
+    /** Exact config key under api-keys for a family (not the GUI section id). */
+    static String configSection(CpaProviderRules.Family family) {
+        for (int i = 0; i < FAMILIES.length; i++) if (FAMILIES[i] == family) return SECTIONS[i];
+        throw new Failure(Reason.MALFORMED);
+    }
     final List<FamilyCount> families;
     final int totalGroups, totalKeyEntries;
     private CpaProviderOverview(List<FamilyCount> families, int groups, int entries) {

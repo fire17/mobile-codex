@@ -60,14 +60,19 @@ final class CpaClient {
         final Metadata metadata;
         final List<String> keys;
         final CpaProviderOverview providers;
+        /** Secret-bearing provider family list (operation 4 only); counts-only toString. */
+        final CpaProviderGroups groups;
         final boolean persisted, runtimeUnverified, ambiguous;
         Reply(int status, Reason reason, String etag, Metadata metadata, List<String> keys) {
             this(status, reason, etag, metadata, keys, null);
         }
         Reply(int status, Reason reason, String etag, Metadata metadata, List<String> keys, CpaProviderOverview providers) {
+            this(status, reason, etag, metadata, keys, providers, null);
+        }
+        Reply(int status, Reason reason, String etag, Metadata metadata, List<String> keys, CpaProviderOverview providers, CpaProviderGroups groups) {
             this.status = status; this.reason = reason; this.etag = etag; this.metadata = metadata;
             this.keys = new SecretKeys(keys == null ? Collections.emptyList() : keys);
-            this.providers = providers;
+            this.providers = providers; this.groups = groups;
             persisted = reason == Reason.PERSISTED_RUNTIME_UNVERIFIED;
             runtimeUnverified = persisted || reason == Reason.AMBIGUOUS_WRITE;
             ambiguous = reason == Reason.AMBIGUOUS_WRITE;
@@ -199,9 +204,26 @@ final class CpaClient {
             return out.toString();
         } catch (Exception e) { throw new IllegalStateException("CPA_CRYPTO_UNAVAILABLE"); }
     }
-    Reply verify(Cancel cancel) { return execute(0, null, null, cancel); }
-    Reply readClientKeys(Cancel cancel) { return execute(1, null, null, cancel); }
-    Reply readProviderOverview(Cancel cancel) { return execute(3, null, null, cancel); }
+    Reply verify(Cancel cancel) { return execute(0, null, null, null, cancel); }
+    Reply readClientKeys(Cancel cancel) { return execute(1, null, null, null, cancel); }
+    Reply readProviderOverview(Cancel cancel) { return execute(3, null, null, null, cancel); }
+    /** One guarded config GET; returns ONE family's secret-bearing list plus the exact ETag to edit against. */
+    Reply readProviderGroups(CpaProviderRules.Family family, Cancel cancel) {
+        if (family == null) return failure(Reason.BAD_INPUT);
+        return execute(4, null, null, family, cancel);
+    }
+    /**
+     * Replace ONE family's whole list: PUT /v8/management/config/api-keys/&lt;section&gt; with the exact strong
+     * ETag from the read it was edited from. Missing/blank/"*"/weak tags never dispatch. A concurrent change
+     * yields 412 PRECONDITION_FAILED carrying the current ETag; callers must re-read, never blindly retry.
+     */
+    Reply replaceProviderGroups(CpaProviderGroups groups, String etag, Cancel cancel) {
+        if (groups == null || !validEtag(etag)) return failure(Reason.BAD_INPUT);
+        return execute(5, groups.body(), etag, groups.family, cancel);
+    }
+    /** 2 = client access keys PUT, 5 = provider family PUT; both are conditional mutations. */
+    private static boolean write(int operation) { return operation == 2 || operation == 5; }
+    private static boolean configRead(int operation) { return operation == 0 || operation == 3 || operation == 4; }
     Reply replaceClientKeys(List<String> keys, String etag, Cancel cancel) {
         if (!validEtag(etag) || keys == null || keys.size() > 256) return failure(Reason.BAD_INPUT);
         JSONArray array = new JSONArray();
@@ -210,7 +232,7 @@ final class CpaClient {
                 return failure(Reason.BAD_INPUT);
             array.put(value);
         }
-        return execute(2, array.toString().getBytes(StandardCharsets.UTF_8), etag, cancel);
+        return execute(2, array.toString().getBytes(StandardCharsets.UTF_8), etag, null, cancel);
     }
     /** Explicit repair ONLY, after caller has cleared its durable rejection with user consent. */
     boolean explicitRetry() {
@@ -234,7 +256,7 @@ final class CpaClient {
         if (rejected()) return Reason.REJECTED;
         return null;
     }
-    private Reply execute(int operation, byte[] body, String etag, Cancel supplied) {
+    private Reply execute(int operation, byte[] body, String etag, CpaProviderRules.Family family, Cancel supplied) {
         Cancel cancel = supplied == null ? new Cancel() : supplied;
         if (key.isEmpty()) return failure(Reason.EMPTY_KEY);
         Reason stop = stopped(cancel); if (stop != null) return failure(stop);
@@ -262,9 +284,9 @@ final class CpaClient {
             }
             stop = stopped(cancel); if (stop != null) return failure(stop);
             Reply verified = null;
-            if (!fingerprint.equals(o.verified) || operation == 0 || operation == 3) {
-                // Provider overview uses this SAME identity-checked config response, not a second fetch.
-                verified = request(operation == 3 ? 3 : 0, null, null, cancel, o);
+            if (!fingerprint.equals(o.verified) || configRead(operation)) {
+                // Provider reads use this SAME identity-checked config response, not a second fetch.
+                verified = request(configRead(operation) ? operation : 0, null, null, family, cancel, o);
                 if (!verified.ok()) {
                     o.verified = null;
                     if (verified.status == 401 || verified.status == 403) rejectOrigin(o);
@@ -273,12 +295,12 @@ final class CpaClient {
                 stop = stopped(cancel); if (stop != null) return failure(stop);
                 o.verified = fingerprint;
             }
-            if (operation == 0 || operation == 3) return verified;
+            if (configRead(operation)) return verified;
             stop = stopped(cancel); if (stop != null) return failure(stop);
-            Reply reply = request(operation, body, etag, cancel, o);
+            Reply reply = request(operation, body, etag, family, cancel, o);
             if (reply.status == 401 || reply.status == 403) { rejectOrigin(o); return reply; }
             stop = stopped(cancel);
-            if (stop != null) return failure(operation == 2 && (reply.persisted || reply.ambiguous) ? Reason.AMBIGUOUS_WRITE : stop);
+            if (stop != null) return failure(write(operation) && (reply.persisted || reply.ambiguous) ? Reason.AMBIGUOUS_WRITE : stop);
             if (!reply.ok()) o.verified = null;
             return reply;
         } finally {
@@ -303,14 +325,14 @@ final class CpaClient {
         final WireGuard wire = new WireGuard();
         boolean identityConfirmed;
     }
-    private Reply request(int operation, byte[] body, String etag, Cancel cancel, Origin origin) {
+    private Reply request(int operation, byte[] body, String etag, CpaProviderRules.Family family, Cancel cancel, Origin origin) {
         try {
             if (control.targetRejected(port, serverId)) { rejectOrigin(origin); return failure(Reason.REJECTED); }
             // Crash/persistence failure leaves a durable pending marker, never an implicit permit.
             control.beginTargetRequest(port, serverId);
         } catch (RuntimeException e) { rejectOrigin(origin); return failure(Reason.REJECTED); }
         ExchangeProof proof = new ExchangeProof();
-        Reply reply = exchange(operation, body, etag, cancel, origin, proof);
+        Reply reply = exchange(operation, body, etag, family, cancel, origin, proof);
         boolean authRejected = reply.status == 401 || reply.status == 403;
         if (!authRejected && !proof.identityConfirmed && proof.wire.started.get()) {
             // Lost status/identity may conceal an auth failure: keep durable PENDING until explicit repair.
@@ -322,27 +344,30 @@ final class CpaClient {
         try { control.finishTargetRequest(port, serverId, authRejected); }
         catch (RuntimeException e) {
             rejectOrigin(origin);
-            return failure(operation == 2 && (reply.persisted || reply.ambiguous) ? Reason.AMBIGUOUS_WRITE : Reason.REJECTED);
+            return failure(write(operation) && (reply.persisted || reply.ambiguous) ? Reason.AMBIGUOUS_WRITE : Reason.REJECTED);
         }
         return reply;
     }
-    private Reply exchange(int operation, byte[] body, String etag, Cancel cancel, Origin origin, ExchangeProof proof) {
+    private Reply exchange(int operation, byte[] body, String etag, CpaProviderRules.Family family, Cancel cancel, Origin origin, ExchangeProof proof) {
         Call call = null;
         Response response = null;
         boolean mutationStarted = false;
         try {
             Reason stop = stopped(cancel); if (stop != null) return failure(stop);
-            String path = operation == 0 || operation == 3 ? "/v8/management/config" : "/v8/management/config/access/api-keys";
+            String path;
+            if (configRead(operation)) path = "/v8/management/config";
+            else if (operation == 5) path = "/v8/management/config/api-keys/" + CpaProviderOverview.configSection(family);
+            else path = "/v8/management/config/access/api-keys";
             Request.Builder request = new Request.Builder().url("http://127.0.0.1:" + port + path)
                     .header("Authorization", "Bearer " + key).header("Accept", "application/json")
                     .header("Cache-Control", "no-store").header("Connection", "close")
                     .tag(WireGuard.class, proof.wire);
-            if (operation == 2) request.header("If-Match", etag).put(RequestBody.create(body, MediaType.get("application/json")));
+            if (write(operation)) request.header("If-Match", etag).put(RequestBody.create(body, MediaType.get("application/json")));
             else request.get();
             call = http.newCall(request.build());
             if (!cancel.attach(call)) return failure(Reason.CANCELLED);
             stop = stopped(cancel); if (stop != null) return failure(stop);
-            mutationStarted = operation == 2;
+            mutationStarted = write(operation);
             // callTimeout actively cancels connect/header/body/write, not just idle reads.
             response = call.execute();
             int status = response.code();
@@ -356,15 +381,15 @@ final class CpaClient {
             // Settle target auth on positive identity even if this caller is cancelled/stale afterwards.
             proof.identityConfirmed = serverId.equals(identity) && uuid(identity);
             stop = stopped(cancel);
-            if (stop != null) return failure(operation == 2 && mutationStarted ? Reason.AMBIGUOUS_WRITE : stop);
-            if (status >= 300 && status < 400) return new Reply(status, operation == 2 ? Reason.AMBIGUOUS_WRITE : Reason.REDIRECT, null, null, null);
-            if (!proof.identityConfirmed) return new Reply(status, operation == 2 ? Reason.AMBIGUOUS_WRITE : Reason.WRONG_IDENTITY, null, null, null);
+            if (stop != null) return failure(write(operation) && mutationStarted ? Reason.AMBIGUOUS_WRITE : stop);
+            if (status >= 300 && status < 400) return new Reply(status, write(operation) ? Reason.AMBIGUOUS_WRITE : Reason.REDIRECT, null, null, null);
+            if (!proof.identityConfirmed) return new Reply(status, write(operation) ? Reason.AMBIGUOUS_WRITE : Reason.WRONG_IDENTITY, null, null, null);
             String actualEtag = response.header("ETag");
             if (!validEtag(actualEtag)) actualEtag = null;
             ResponseBody responseBody = response.body();
             byte[] bytes = responseBody == null ? new byte[0] : read(responseBody.byteStream(), responseBody.contentLength());
             stop = stopped(cancel);
-            if (stop != null) return failure(operation == 2 ? Reason.AMBIGUOUS_WRITE : stop);
+            if (stop != null) return failure(write(operation) ? Reason.AMBIGUOUS_WRITE : stop);
             Object parsed;
             try {
                 String json = StandardCharsets.UTF_8.newDecoder()
@@ -374,14 +399,14 @@ final class CpaClient {
                 new JsonCheck(json).check();
                 JSONTokener tokener = new JSONTokener(json);
                 parsed = tokener.nextValue();
-                if (tokener.nextClean() != 0) return new Reply(status, operation == 2 ? Reason.AMBIGUOUS_WRITE : Reason.MALFORMED, null, null, null);
-            } catch (Exception e) { return new Reply(status, operation == 2 && status == 200 ? Reason.AMBIGUOUS_WRITE : Reason.MALFORMED, null, null, null); }
+                if (tokener.nextClean() != 0) return new Reply(status, write(operation) ? Reason.AMBIGUOUS_WRITE : Reason.MALFORMED, null, null, null);
+            } catch (Exception e) { return new Reply(status, write(operation) && status == 200 ? Reason.AMBIGUOUS_WRITE : Reason.MALFORMED, null, null, null); }
             if (status != 200) {
                 Reason reason = error(status, parsed);
-                return new Reply(status, operation == 2 && reason == Reason.HTTP_ERROR ? Reason.AMBIGUOUS_WRITE : reason, actualEtag, null, null);
+                return new Reply(status, write(operation) && reason == Reason.HTTP_ERROR ? Reason.AMBIGUOUS_WRITE : reason, actualEtag, null, null);
             }
-            if (actualEtag == null) return new Reply(status, operation == 2 ? Reason.AMBIGUOUS_WRITE : Reason.MALFORMED, null, null, null);
-            if (operation == 0 || operation == 3) {
+            if (actualEtag == null) return new Reply(status, write(operation) ? Reason.AMBIGUOUS_WRITE : Reason.MALFORMED, null, null, null);
+            if (configRead(operation)) {
                 if (!(parsed instanceof JSONObject)) return failure(Reason.MALFORMED);
                 JSONObject root = (JSONObject) parsed;
                 if (!supportedVersion(root.opt("config-version"))) return new Reply(status, Reason.MALFORMED, null, null, null);
@@ -392,13 +417,16 @@ final class CpaClient {
                 if (version == null || !version.matches("[A-Za-z0-9.+_-]{1,64}")) version = "unknown";
                 boolean plugin = "true".equalsIgnoreCase(response.header("X-CPA-SUPPORT-PLUGIN"));
                 CpaProviderOverview providers = null;
-                if (operation == 3) {
-                    try { providers = CpaProviderOverview.fromConfig(root); }
-                    catch (CpaProviderOverview.Failure failure) {
+                CpaProviderGroups groups = null;
+                if (operation == 3 || operation == 4) {
+                    try {
+                        if (operation == 3) providers = CpaProviderOverview.fromConfig(root);
+                        else groups = CpaProviderGroups.fromConfig(root, family);
+                    } catch (CpaProviderOverview.Failure failure) {
                         return failure(failure.reason == CpaProviderOverview.Reason.TOO_LARGE ? Reason.TOO_LARGE : Reason.MALFORMED);
                     }
                 }
-                return new Reply(status, Reason.OK, actualEtag, new Metadata(serverId, version, plugin), null, providers);
+                return new Reply(status, Reason.OK, actualEtag, new Metadata(serverId, version, plugin), null, providers, groups);
             }
             if (operation == 1) {
                 if (!(parsed instanceof JSONArray)) return failure(Reason.MALFORMED);
@@ -418,14 +446,14 @@ final class CpaClient {
                     || !serverId.equals(ack.opt("server-id")))
                 return new Reply(status, Reason.AMBIGUOUS_WRITE, actualEtag, null, null);
             return new Reply(status, Reason.PERSISTED_RUNTIME_UNVERIFIED, actualEtag, null, null);
-        } catch (TooLarge e) { return failure(operation == 2 && mutationStarted ? Reason.AMBIGUOUS_WRITE : Reason.TOO_LARGE); }
+        } catch (TooLarge e) { return failure(write(operation) && mutationStarted ? Reason.AMBIGUOUS_WRITE : Reason.TOO_LARGE); }
         catch (InterruptedIOException e) {
             Reason stop = stopped(cancel);
-            return failure(operation == 2 && mutationStarted ? Reason.AMBIGUOUS_WRITE : stop != null ? stop : Reason.TIMEOUT);
+            return failure(write(operation) && mutationStarted ? Reason.AMBIGUOUS_WRITE : stop != null ? stop : Reason.TIMEOUT);
         }
         catch (Exception e) {
             Reason stop = stopped(cancel);
-            return failure(operation == 2 && mutationStarted ? Reason.AMBIGUOUS_WRITE : stop != null ? stop : Reason.IO);
+            return failure(write(operation) && mutationStarted ? Reason.AMBIGUOUS_WRITE : stop != null ? stop : Reason.IO);
         } finally {
             if (call != null) { cancel.detach(call); call.cancel(); }
             if (response != null) response.close();
