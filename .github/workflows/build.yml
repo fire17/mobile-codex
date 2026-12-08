@@ -72,6 +72,16 @@ jobs:
           name: mobile-codex
           path: mobile-codex.apk
 
+      - name: Upload test-branch JUnit evidence (non-blocking)
+        if: always() && github.ref_name == 'mobile-codex-api-plan'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpa-junit-results
+          path: app/build/test-results/testReleaseUnitTest/*.xml
+          if-no-files-found: warn
+          retention-days: 7
+
       - name: Report unit-test result
         if: always()
         run: echo "UNIT_TESTS=${{ steps.unit_tests.outcome }}"

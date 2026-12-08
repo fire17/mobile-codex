@@ -597,6 +597,145 @@ public class CpaClientTest {
             assertTrue(reply.ambiguous); assertFalse(reply.persisted); assertEquals(1, f.puts.get());
         }
     }
+    private static String providerConfig() throws Exception {
+        org.json.JSONObject codex = new org.json.JSONObject().put("name", "CPA_SYNTHETIC_PROVIDER_NAME")
+                .put("base-url", "https://synthetic.invalid/private")
+                .put("keys", new JSONArray().put(new org.json.JSONObject().put("api-key", "CPA_SYNTHETIC_UPSTREAM_KEY")));
+        org.json.JSONObject openai = new org.json.JSONObject().put("disabled", true).put("keys", new JSONArray()
+                .put(new org.json.JSONObject().put("api-key", "CPA_SYNTHETIC_COMPAT_KEY_A"))
+                .put(new org.json.JSONObject().put("api-key", "CPA_SYNTHETIC_COMPAT_KEY_B")));
+        return new org.json.JSONObject(CONFIG).put("api-keys", new org.json.JSONObject()
+                .put("codex", new JSONArray().put(codex)).put("openai-compatibility", new JSONArray().put(openai))).toString();
+    }
+    @Test public void providerOverviewUsesOneGuardedConfigGetAndReturnsCountsOnly() throws Exception {
+        try (Fixture f = new Fixture()) {
+            String config = providerConfig();
+            f.handler = request -> {
+                assertEquals("GET", request.getMethod()); assertEquals("/v8/management/config", request.getPath());
+                assertEquals("Bearer " + KEY, request.getHeader("Authorization")); assertNull(request.getHeader("X-Management-Key"));
+                return resp(200, config, ETAG);
+            };
+            CpaClient client = f.client(new Gate()); assertTrue(client.explicitRetry());
+            CpaClient.Reply reply = client.readProviderOverview(null);
+            assertTrue(reply.ok()); assertNotNull(reply.providers); assertEquals(ETAG, reply.etag); assertEquals(ID, reply.metadata.serverId);
+            assertTrue(reply.keys.isEmpty()); assertEquals(8, reply.providers.families.size());
+            assertEquals(2, reply.providers.totalGroups); assertEquals(3, reply.providers.totalKeyEntries);
+            assertEquals(1, f.requests.get()); assertEquals(1, f.config.get()); assertEquals(0, f.lists.get()); assertEquals(0, f.puts.get());
+            assertEquals(3, client.readProviderOverview(null).providers.totalKeyEntries);
+            assertEquals(2, f.requests.get()); // one explicit refresh, not implicit verification + second fetch
+            f.handler = request -> resp(200, CONFIG, ETAG); // client access keys alone are NOT provider entries
+            CpaClient.Reply empty = client.readProviderOverview(null);
+            assertTrue(empty.ok()); assertEquals(0, empty.providers.totalGroups); assertEquals(0, empty.providers.totalKeyEntries);
+            assertEquals(8, empty.providers.families.size()); assertEquals(3, f.requests.get()); assertEquals(0, f.lists.get());
+            String rendered = reply + " " + reply.providers + " " + reply.providers.families;
+            for (String value : Arrays.asList("CPA_SYNTHETIC", "synthetic.invalid", "secret-key", CLIENT)) assertFalse(rendered.contains(value));
+            assertNull(new CpaClient.Reply(0, CpaClient.Reason.IO, null, null, null).providers); // old constructor compatible
+        }
+    }
+    @Test public void providerOverviewRejectsIdentityVersionMissingEtagAndMalformedWithoutCounts() throws Exception {
+        for (String kind : Arrays.asList("header-id", "body-id", "version", "string-version", "etag", "json", "provider-shape")) {
+            try (Fixture f = new Fixture()) {
+                String config = providerConfig();
+                if (kind.equals("body-id")) config = config.replace(ID, GEN);
+                if (kind.equals("version")) config = config.replace("\"config-version\":8", "\"config-version\":9");
+                if (kind.equals("string-version")) config = config.replace("\"config-version\":8", "\"config-version\":\"8\"");
+                if (kind.equals("json")) config = "{\"CPA_SYNTHETIC_BROKEN\":";
+                if (kind.equals("provider-shape")) config = new org.json.JSONObject(CONFIG).put("api-keys", "CPA_SYNTHETIC_BAD_SHAPE").toString();
+                final String body = config;
+                f.handler = request -> {
+                    MockResponse response = resp(200, body, kind.equals("etag") ? null : ETAG);
+                    if (kind.equals("header-id")) response.setHeader("X-CPA-SERVER-ID", GEN);
+                    return response;
+                };
+                CpaClient client = f.client(new Gate()); assertTrue(client.explicitRetry());
+                CpaClient.Reply reply = client.readProviderOverview(null);
+                assertEquals(kind.equals("header-id") || kind.equals("body-id") ? CpaClient.Reason.WRONG_IDENTITY : CpaClient.Reason.MALFORMED, reply.reason);
+                assertNull(reply.providers); assertNull(reply.metadata); assertTrue(reply.keys.isEmpty());
+                assertEquals(1, f.requests.get()); assertEquals(0, f.lists.get()); assertEquals(0, f.puts.get());
+            }
+        }
+    }
+    @Test public void providerOverviewBoundsResponseAndKeepsOldImmutableSnapshotOnBadRefresh() throws Exception {
+        try (Fixture f = new Fixture()) {
+            String config = providerConfig(); f.handler = request -> resp(200, config, ETAG);
+            CpaClient client = f.client(new Gate()); assertTrue(client.explicitRetry());
+            CpaProviderOverview old = client.readProviderOverview(null).providers;
+            assertNotNull(old);
+            f.handler = request -> resp(200, new org.json.JSONObject(CONFIG).put("api-keys", new org.json.JSONObject()
+                    .put("codex", new JSONArray().put(new org.json.JSONObject().put("keys", new JSONArray().put("CPA_SYNTHETIC_BAD_ENTRY"))))).toString(), ETAG);
+            CpaClient.Reply bad = client.readProviderOverview(null);
+            assertEquals(CpaClient.Reason.MALFORMED, bad.reason); assertNull(bad.providers);
+            assertEquals(2, old.totalGroups); assertEquals(3, old.totalKeyEntries); assertEquals(2, f.requests.get());
+            JSONArray tooMany = new JSONArray();
+            for (int i = 0; i <= CpaProviderOverview.MAX_GROUPS; i++) tooMany.put(new org.json.JSONObject().put("keys", new JSONArray()));
+            String capped = new org.json.JSONObject(CONFIG).put("api-keys", new org.json.JSONObject().put("codex", tooMany)).toString();
+            f.handler = request -> resp(200, capped, ETAG);
+            CpaClient.Reply cappedReply = client.readProviderOverview(null);
+            assertEquals(CpaClient.Reason.TOO_LARGE, cappedReply.reason); assertNull(cappedReply.providers);
+            assertEquals(3, old.totalKeyEntries); assertEquals(3, f.requests.get());
+        }
+        try (Fixture f = new Fixture()) {
+            f.handler = request -> resp(200, providerConfig(), ETAG);
+            CpaClient client = f.client(new Gate(), KEY, new CpaClient.Limits(500, 500, 500, 128)); assertTrue(client.explicitRetry());
+            CpaClient.Reply large = client.readProviderOverview(null);
+            assertEquals(CpaClient.Reason.TOO_LARGE, large.reason); assertNull(large.providers); assertEquals(1, f.requests.get());
+        }
+    }
+    @Test public void providerOverviewBlankCancelledStaleAndRejectedDispatchRulesRemain() throws Exception {
+        try (Fixture f = new Fixture()) {
+            Gate gate = new Gate(); CpaClient client = f.client(gate); assertTrue(client.explicitRetry());
+            CpaClient.Cancel cancel = new CpaClient.Cancel(); cancel.cancel();
+            assertEquals(CpaClient.Reason.CANCELLED, client.readProviderOverview(cancel).reason);
+            gate.current.set(false); assertEquals(CpaClient.Reason.STALE, client.readProviderOverview(null).reason);
+            CpaClient blank = f.client(new Gate(), "", new CpaClient.Limits(500, 500, 500, 1024));
+            assertEquals(CpaClient.Reason.EMPTY_KEY, blank.readProviderOverview(null).reason); assertEquals(0, f.requests.get());
+        }
+        for (int status : new int[]{401, 403}) try (Fixture f = new Fixture()) {
+            f.handler = request -> resp(status, "{}", null);
+            Gate gate = new Gate(); CpaClient client = f.client(gate); assertTrue(client.explicitRetry());
+            CpaClient.Reply rejected = client.readProviderOverview(null);
+            assertEquals(CpaClient.Reason.REJECTED, rejected.reason); assertNull(rejected.providers);
+            assertTrue(gate.rejected.get()); assertTrue(gate.targetRejected(f.port(), ID));
+            assertEquals(CpaClient.Reason.REJECTED, client.readProviderOverview(null).reason); assertEquals(1, f.requests.get());
+        }
+    }
+    @Test public void providerOverviewDiscardsInFlightCancelOrDeletedGeneration() throws Exception {
+        for (boolean delete : new boolean[]{false, true}) try (Fixture f = new Fixture()) {
+            CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+            String config = providerConfig();
+            f.handler = request -> { entered.countDown(); assertTrue(release.await(2, TimeUnit.SECONDS)); return resp(200, config, ETAG); };
+            Gate gate = new Gate(); CpaClient client = f.client(gate); assertTrue(client.explicitRetry());
+            ExecutorService pool = Executors.newSingleThreadExecutor(); CpaClient.Cancel cancel = new CpaClient.Cancel();
+            try {
+                Future<CpaClient.Reply> result = pool.submit(() -> client.readProviderOverview(cancel)); assertTrue(entered.await(1, TimeUnit.SECONDS));
+                if (delete) gate.current.set(false); else cancel.cancel(); release.countDown();
+                CpaClient.Reply reply = result.get(2, TimeUnit.SECONDS);
+                assertEquals(delete ? CpaClient.Reason.STALE : CpaClient.Reason.CANCELLED, reply.reason); assertNull(reply.providers);
+                assertEquals(1, f.requests.get()); assertEquals(0, f.lists.get());
+            } finally { release.countDown(); pool.shutdownNow(); }
+        }
+    }
+    @Test public void providerOverviewRedirectNeverForwardsAuthOrPublishesCounts() throws Exception {
+        try (Fixture source = new Fixture(); Fixture sink = new Fixture()) {
+            source.handler = request -> resp(307, "{}", null).setHeader("Location", "http://127.0.0.1:" + sink.port() + "/CPA_SYNTHETIC_SINK");
+            CpaClient client = source.client(new Gate()); assertTrue(client.explicitRetry());
+            CpaClient.Reply reply = client.readProviderOverview(null);
+            assertEquals(CpaClient.Reason.REDIRECT, reply.reason); assertNull(reply.providers);
+            assertEquals(1, source.requests.get()); assertEquals(0, sink.requests.get());
+        }
+    }
+    @Test public void providerOverviewTimeoutDoesNotImplicitlyRetryAndLeavesTargetPending() throws Exception {
+        try (Fixture f = new Fixture()) {
+            CountDownLatch release = new CountDownLatch(1);
+            f.handler = request -> { release.await(2, TimeUnit.SECONDS); return drop(); };
+            CpaClient client = f.client(new Gate(), KEY, new CpaClient.Limits(100, 100, 100, 1024, 100)); assertTrue(client.explicitRetry());
+            try {
+                CpaClient.Reply reply = client.readProviderOverview(null);
+                assertEquals(CpaClient.Reason.TIMEOUT, reply.reason); assertNull(reply.providers);
+                assertEquals(CpaClient.Reason.REJECTED, client.readProviderOverview(null).reason); assertEquals(1, f.requests.get());
+            } finally { release.countDown(); }
+        }
+    }
     @Test public void badTargetAndHeaderInjectionAreRejectedBeforeNetwork() {
         for (int port : new int[]{-1, 0, 65536}) {
             try { new CpaClient(port, GEN, ID, KEY, new Gate()); fail(); }

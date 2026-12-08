@@ -163,8 +163,15 @@ public final class CpaActivity extends Activity {
         limits.addView(text("Core installation, foreground lifetime and phone behavior are not device-verified yet.", 14, Ui.AMBER));
         column.addView(limits);
 
+        LinearLayout providers = card("Providers");
+        providers.addView(text("Read-only configured group and key-entry counts. Opening this overview fetches nothing; only its explicit Load action reads the owned local core.", 14, Ui.DIM));
+        Button openProviders = button("Open provider overview", Ui.CHIP, Ui.FG);
+        openProviders.setOnClickListener(v -> CpaProvidersActivity.show(this, n, profileCreatedAt)); // Cached public identity only.
+        providers.addView(openProviders, actionLayout());
+        column.addView(providers);
+
         LinearLayout pending = card("Not available in this candidate");
-        pending.addView(text("Providers, new OAuth accounts, quota, routing, agent setup, usage, plugins and advanced configuration remain requested work. They are not implemented by these setup controls.", 14, Ui.DIM));
+        pending.addView(text("Provider editing and discovery, new OAuth accounts, quota, routing, agent setup, usage, plugins and advanced configuration remain requested work. The read-only provider overview is not full provider management.", 14, Ui.DIM));
         pending.addView(text("Management-key replacement and client-list editing are disabled while rotation and recovery safety remain gated. Existing Codex logins are never imported.", 14, Ui.DIM));
         column.addView(pending);
         scroll.addView(column);

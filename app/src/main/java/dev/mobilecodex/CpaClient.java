@@ -59,10 +59,15 @@ final class CpaClient {
         final String etag;
         final Metadata metadata;
         final List<String> keys;
+        final CpaProviderOverview providers;
         final boolean persisted, runtimeUnverified, ambiguous;
         Reply(int status, Reason reason, String etag, Metadata metadata, List<String> keys) {
+            this(status, reason, etag, metadata, keys, null);
+        }
+        Reply(int status, Reason reason, String etag, Metadata metadata, List<String> keys, CpaProviderOverview providers) {
             this.status = status; this.reason = reason; this.etag = etag; this.metadata = metadata;
             this.keys = new SecretKeys(keys == null ? Collections.emptyList() : keys);
+            this.providers = providers;
             persisted = reason == Reason.PERSISTED_RUNTIME_UNVERIFIED;
             runtimeUnverified = persisted || reason == Reason.AMBIGUOUS_WRITE;
             ambiguous = reason == Reason.AMBIGUOUS_WRITE;
@@ -196,6 +201,7 @@ final class CpaClient {
     }
     Reply verify(Cancel cancel) { return execute(0, null, null, cancel); }
     Reply readClientKeys(Cancel cancel) { return execute(1, null, null, cancel); }
+    Reply readProviderOverview(Cancel cancel) { return execute(3, null, null, cancel); }
     Reply replaceClientKeys(List<String> keys, String etag, Cancel cancel) {
         if (!validEtag(etag) || keys == null || keys.size() > 256) return failure(Reason.BAD_INPUT);
         JSONArray array = new JSONArray();
@@ -256,8 +262,9 @@ final class CpaClient {
             }
             stop = stopped(cancel); if (stop != null) return failure(stop);
             Reply verified = null;
-            if (!fingerprint.equals(o.verified) || operation == 0) {
-                verified = request(0, null, null, cancel, o);
+            if (!fingerprint.equals(o.verified) || operation == 0 || operation == 3) {
+                // Provider overview uses this SAME identity-checked config response, not a second fetch.
+                verified = request(operation == 3 ? 3 : 0, null, null, cancel, o);
                 if (!verified.ok()) {
                     o.verified = null;
                     if (verified.status == 401 || verified.status == 403) rejectOrigin(o);
@@ -266,7 +273,7 @@ final class CpaClient {
                 stop = stopped(cancel); if (stop != null) return failure(stop);
                 o.verified = fingerprint;
             }
-            if (operation == 0) return verified;
+            if (operation == 0 || operation == 3) return verified;
             stop = stopped(cancel); if (stop != null) return failure(stop);
             Reply reply = request(operation, body, etag, cancel, o);
             if (reply.status == 401 || reply.status == 403) { rejectOrigin(o); return reply; }
@@ -325,7 +332,7 @@ final class CpaClient {
         boolean mutationStarted = false;
         try {
             Reason stop = stopped(cancel); if (stop != null) return failure(stop);
-            String path = operation == 0 ? "/v8/management/config" : "/v8/management/config/access/api-keys";
+            String path = operation == 0 || operation == 3 ? "/v8/management/config" : "/v8/management/config/access/api-keys";
             Request.Builder request = new Request.Builder().url("http://127.0.0.1:" + port + path)
                     .header("Authorization", "Bearer " + key).header("Accept", "application/json")
                     .header("Cache-Control", "no-store").header("Connection", "close")
@@ -374,7 +381,7 @@ final class CpaClient {
                 return new Reply(status, operation == 2 && reason == Reason.HTTP_ERROR ? Reason.AMBIGUOUS_WRITE : reason, actualEtag, null, null);
             }
             if (actualEtag == null) return new Reply(status, operation == 2 ? Reason.AMBIGUOUS_WRITE : Reason.MALFORMED, null, null, null);
-            if (operation == 0) {
+            if (operation == 0 || operation == 3) {
                 if (!(parsed instanceof JSONObject)) return failure(Reason.MALFORMED);
                 JSONObject root = (JSONObject) parsed;
                 if (!supportedVersion(root.opt("config-version"))) return new Reply(status, Reason.MALFORMED, null, null, null);
@@ -384,7 +391,14 @@ final class CpaClient {
                 String version = response.header("X-CPA-VERSION");
                 if (version == null || !version.matches("[A-Za-z0-9.+_-]{1,64}")) version = "unknown";
                 boolean plugin = "true".equalsIgnoreCase(response.header("X-CPA-SUPPORT-PLUGIN"));
-                return new Reply(status, Reason.OK, actualEtag, new Metadata(serverId, version, plugin), null);
+                CpaProviderOverview providers = null;
+                if (operation == 3) {
+                    try { providers = CpaProviderOverview.fromConfig(root); }
+                    catch (CpaProviderOverview.Failure failure) {
+                        return failure(failure.reason == CpaProviderOverview.Reason.TOO_LARGE ? Reason.TOO_LARGE : Reason.MALFORMED);
+                    }
+                }
+                return new Reply(status, Reason.OK, actualEtag, new Metadata(serverId, version, plugin), null, providers);
             }
             if (operation == 1) {
                 if (!(parsed instanceof JSONArray)) return failure(Reason.MALFORMED);
