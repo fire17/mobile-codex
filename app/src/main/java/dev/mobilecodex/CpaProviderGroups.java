@@ -46,13 +46,18 @@ final class CpaProviderGroups {
         }
         CpaProviderGroups copy;
         try { copy = new CpaProviderGroups(family, new JSONArray(values.toString()), entries); }
-        catch (RuntimeException e) { throw new CpaProviderOverview.Failure(CpaProviderOverview.Reason.MALFORMED); }
+        // Android's org.json declares a checked JSONException; the JVM test library's is unchecked.
+        catch (Exception e) { throw new CpaProviderOverview.Failure(CpaProviderOverview.Reason.MALFORMED); }
         if (copy.json.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_BODY_BYTES)
             throw new CpaProviderOverview.Failure(CpaProviderOverview.Reason.TOO_LARGE);
         return copy;
     }
     /** Independent deep copy for editing. Private data: never log or render it raw. */
-    JSONArray export() { return new JSONArray(json); }
+    JSONArray export() {
+        // json was produced by JSONArray.toString() at construction, so a parse failure is a broken invariant.
+        try { return new JSONArray(json); }
+        catch (Exception e) { throw new IllegalStateException("CPA_PROVIDER_GROUPS_COPY"); }
+    }
     byte[] body() { return json.getBytes(java.nio.charset.StandardCharsets.UTF_8); }
     @Override public String toString() { return "CpaProviderGroups[" + family.name() + ",groups=" + groups + ",keyEntries=" + keyEntries + "]"; }
 }

@@ -847,7 +847,7 @@ public class CpaClientTest {
             assertEquals(0, f.puts.get());
         }
     }
-    @Test public void providerGroupsDraftValidationRejectsBadShapesWithoutLeakingValues() {
+    @Test public void providerGroupsDraftValidationRejectsBadShapesWithoutLeakingValues() throws Exception {
         Object[] bad = {new JSONArray().put("CPA_SYNTHETIC_STRING_GROUP"),
                 new JSONArray().put(new org.json.JSONObject().put("name", "CPA_SYNTHETIC_NO_KEYS")),
                 new JSONArray().put(new org.json.JSONObject().put("keys", new JSONArray().put("CPA_SYNTHETIC_RAW_KEY")))};
