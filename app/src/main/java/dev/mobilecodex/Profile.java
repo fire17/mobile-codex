@@ -89,6 +89,7 @@ final class Profile {
     }
 
     static synchronized Profile add(Context c, int n) {
+        if (CpaRuntime.deleting(n)) throw new IllegalStateException("CPA_REMOVAL_BUSY");
         List<Profile> list = load(c);
         for (Profile p : list) if (p.n == n) return p;
         Profile p = new Profile(n, "", System.currentTimeMillis());
@@ -97,13 +98,29 @@ final class Profile {
         return p;
     }
 
-    static synchronized void remove(Context c, int n) {
-        List<Profile> list = load(c);
-        for (int i = list.size() - 1; i >= 0; i--) if (list.get(i).n == n) list.remove(i);
-        save(c, list);
-        Opener.history(c).clear(n); // a later account reusing codexN must not inherit this one's open history
-        // the APIPlan dashboard keeps its owner key in WebView localStorage: drop it with the account
-        try { new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> android.webkit.WebStorage.getInstance().deleteAllData()); } catch (Exception ignored) {}
+    static void remove(Context c, int n) {
+        CpaRuntime.RemovalGuard held = CpaRuntime.activeRemoval(n);
+        if (held == null) {
+            Profile current = find(c, n);
+            if (current == null) return; // idempotent failed-create cleanup
+            // An n-only legacy fallback has no authority to erase a live CPA generation.
+            if (CpaRuntime.hasCpaState(c, n)) throw new IllegalStateException("CPA_REMOVAL_GUARD_REQUIRED");
+            try (CpaRuntime.RemovalGuard guard = CpaRuntime.beginProfileRemoval(c, n, current.createdAt)) { remove(c, n); }
+            return;
+        }
+        CpaRuntime.checkRemoval(c, held);
+        synchronized (Profile.class) {
+            CpaRuntime.checkRemoval(c, held);
+            if (find(c, n) == null) return;
+            List<Profile> list = load(c);
+            for (int i = list.size() - 1; i >= 0; i--) if (list.get(i).n == n) list.remove(i);
+            save(c, list);
+            if (find(c, n) != null) throw new IllegalStateException("CPA_PROFILE_REMOVE_FAILED");
+            Opener.history(c).clear(n); // a later account reusing codexN must not inherit this one's open history
+            // the APIPlan dashboard keeps its owner key in WebView localStorage: drop it with the account
+            try { new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> android.webkit.WebStorage.getInstance().deleteAllData()); } catch (Exception ignored) {}
+        }
+        // The OUTER guard stays held across physical removal and this record update; only its close releases it.
     }
 
     /** Label = the account email from account/read; kept in app-private storage only, never logged. */

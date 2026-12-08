@@ -62,6 +62,7 @@ android {
 
 dependencies {
     implementation("com.github.termux.termux-app:terminal-view:v0.118.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
     // JVM unit tests (RolloutParserTest): the real org.json, since android.jar only ships stubs
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

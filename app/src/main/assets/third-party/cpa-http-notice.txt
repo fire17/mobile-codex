@@ -1,0 +1,14 @@
+Third-party HTTP transport dependencies
+
+This application uses OkHttp (com.squareup.okhttp3:okhttp:4.12.0),
+with Okio and Kotlin standard-library dependencies supplied by their
+respective projects. The Maven publication metadata for these components
+identifies the Apache License, Version 2.0.
+
+A copy of that license is included alongside this notice in
+cpa-http-apache-2.0.txt. These projects are independent dependencies;
+this application is not endorsed by or impersonating their maintainers.
+
+The application links to unmodified published dependency artifacts.
+The application's own transport adapter, policy, user interface and
+security-state logic are separate application code.

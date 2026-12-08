@@ -280,9 +280,19 @@ public class MainActivity extends Activity implements CodexService.Listener, Sta
             Profile p = Profile.find(this, n);
             if (p == null || !p.signedIn(this)) {
                 if (prefs.getBoolean("loginCreated", false)) {
-                    runCapture(Profile.removeScript(n));
-                    Profile.forget(this, n);
-                    Profile.remove(this, n);
+                    // Fence this exact profile before the guest home can disappear.
+                    try (CpaRuntime.RemovalGuard guard = CpaRuntime.beginProfileRemoval(this, n, p == null ? -1 : p.createdAt)) {
+                        if (!runCapture(Profile.removeScript(n)).contains("MC_OK"))
+                            throw new IllegalStateException("ACCOUNT_REMOVE_FAILED");
+                        Profile.forget(this, n);
+                        Profile.remove(this, n);
+                    } catch (Exception cleanupFailed) {
+                        ui.post(() -> {
+                            setStatus("Account cleanup needs attention", false);
+                            version.setText("Cleanup could not finish safely. Review the account before retrying removal.");
+                        });
+                        return; // Keep pending identity; never remove a replacement or report success.
+                    }
                 }
                 prefs.edit().remove("loginN").remove("loginCreated").apply();
             }
@@ -492,16 +502,31 @@ public class MainActivity extends Activity implements CodexService.Listener, Sta
         updateSignInGate();
         setStatus("Removing " + p.user() + "…", true);
         new Thread(() -> {
-            if (p.signedIn(this)) runCaptureAs(p, "timeout 20 /usr/local/bin/codex logout >/dev/null 2>&1; true");
-            String out = runCapture(Profile.removeScript(p.n));
-            boolean gone = out.contains("MC_OK");
-            if (gone) { Profile.forget(this, p.n); Avatar.forget(this, p.n); Profile.remove(this, p.n); }
-            usageCache.remove(p.n);
-            prefs.edit().remove("hasSession_" + p.n).apply();
+            boolean removed = false;
+            boolean cleanupBlocked = false;
+            try (CpaRuntime.RemovalGuard guard = CpaRuntime.beginProfileRemoval(this, p.n, p.createdAt)) {
+                if (p.signedIn(this)) runCaptureAs(p, "timeout 20 /usr/local/bin/codex logout >/dev/null 2>&1; true");
+                String out = runCapture(Profile.removeScript(p.n));
+                if (out.contains("MC_OK")) {
+                    Profile.forget(this, p.n);
+                    Avatar.forget(this, p.n);
+                    Profile.remove(this, p.n);
+                    usageCache.remove(p.n);
+                    prefs.edit().remove("hasSession_" + p.n).apply();
+                    removed = true;
+                }
+            } catch (Exception cleanupFailed) {
+                cleanupBlocked = true; // No raw custody/process exception is surfaced.
+            }
+            final boolean gone = removed;
+            final boolean blocked = cleanupBlocked;
             ui.post(() -> {
                 busyAccounts = false;
-                if (cur != null && cur.n == p.n) { cur = null; Linux.current = null; homeRoot = null; chatStarted = false; }
-                setStatus(gone ? "Removed" : "Couldn't remove " + p.user(), false);
+                if (gone && cur != null && cur.n == p.n && cur.createdAt == p.createdAt) {
+                    cur = null; Linux.current = null; homeRoot = null; chatStarted = false;
+                }
+                setStatus(gone ? "Removed" : blocked ? "Account removal paused" : "Couldn't remove " + p.user(), false);
+                if (blocked) version.setText("Account identity changed or private cleanup could not finish safely. Nothing will retry removal automatically.");
                 renderAccounts();
             });
         }).start();
@@ -630,12 +655,20 @@ public class MainActivity extends Activity implements CodexService.Listener, Sta
                 int n = Profile.nextN(this);
                 String out = runCapture(Profile.createScript(n));
                 if (!out.contains("MC_OK")) {
-                    runCapture(Profile.removeScript(n));
-                    Profile.forget(this, n);
+                    boolean cleanupBlocked = false;
+                    // This user was never registered: -1 must reject any Profile now occupying n.
+                    try (CpaRuntime.RemovalGuard guard = CpaRuntime.beginProfileRemoval(this, n, -1)) {
+                        if (!runCapture(Profile.removeScript(n)).contains("MC_OK"))
+                            throw new IllegalStateException("ACCOUNT_REMOVE_FAILED");
+                        Profile.forget(this, n);
+                    } catch (Exception cleanupFailed) {
+                        cleanupBlocked = true;
+                    }
+                    final boolean blocked = cleanupBlocked;
                     ui.post(() -> {
                         busyAccounts = false;
-                        setStatus("Couldn't create a Linux user", false);
-                        version.setText(tail(out.trim(), 300));
+                        setStatus(blocked ? "Account cleanup paused" : "Couldn't create a Linux user", false);
+                        version.setText(blocked ? "Cleanup could not verify the original account safely. Review accounts before retrying." : tail(out.trim(), 300));
                         updateSignInGate();
                     });
                     return;
@@ -677,11 +710,11 @@ public class MainActivity extends Activity implements CodexService.Listener, Sta
             checkSignedIn();
             return;
         }
-        abandonLogin(n, error);
+        abandonLogin(n, p, error);
     }
 
     /** Sign-in failed or was cancelled: a user we just created is deleted again (deluser --remove-home). */
-    private void abandonLogin(int n, String error) {
+    private void abandonLogin(int n, Profile expected, String error) {
         boolean created = prefs.getBoolean("loginCreated", false);
         prefs.edit().remove("loginN").remove("loginCreated").apply();
         loginStarted = false;
@@ -691,10 +724,27 @@ public class MainActivity extends Activity implements CodexService.Listener, Sta
         busyAccounts = true;
         updateSignInGate();
         new Thread(() -> {
-            runCapture(Profile.removeScript(n));
-            Profile.forget(this, n);
-            Profile.remove(this, n);
-            ui.post(() -> { busyAccounts = false; renderAccounts(); });
+            boolean cleanupBlocked = false;
+            try {
+                if (expected != null && expected.n != n) throw new IllegalStateException("ACCOUNT_CHANGED");
+                try (CpaRuntime.RemovalGuard guard = CpaRuntime.beginProfileRemoval(this, n, expected == null ? -1 : expected.createdAt)) {
+                    if (!runCapture(Profile.removeScript(n)).contains("MC_OK"))
+                        throw new IllegalStateException("ACCOUNT_REMOVE_FAILED");
+                    Profile.forget(this, n);
+                    Profile.remove(this, n);
+                }
+            } catch (Exception cleanupFailed) {
+                cleanupBlocked = true;
+            }
+            final boolean blocked = cleanupBlocked;
+            ui.post(() -> {
+                busyAccounts = false;
+                if (blocked) {
+                    setStatus("Account cleanup paused", false);
+                    version.setText("The original account could not be removed safely. Review accounts before retrying.");
+                }
+                renderAccounts();
+            });
         }).start();
     }
 
@@ -897,6 +947,25 @@ public class MainActivity extends Activity implements CodexService.Listener, Sta
         LinearLayout.LayoutParams apl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         apl.topMargin = dp(12);
         root.addView(ap, apl);
+
+        // Separate, account-scoped CPA foundation candidate; no setup or probes on entry.
+        LinearLayout cpa = new LinearLayout(this);
+        cpa.setOrientation(LinearLayout.VERTICAL);
+        cpa.setBackground(round(BUBBLE_AI, dp(18)));
+        cpa.setPadding(dp(18), dp(16), dp(18), dp(16));
+        cpa.setMinimumHeight(dp(64));
+        cpa.setFocusable(true);
+        TextView cpat = text("Local proxy", 16, FG);
+        cpat.setTypeface(Typeface.DEFAULT_BOLD);
+        cpa.addView(cpat);
+        TextView cpas = text("CPA core setup · test build, not full management", 12, DIM);
+        cpas.setPadding(0, dp(4), 0, 0);
+        cpa.addView(cpas);
+        cpa.setContentDescription("Local proxy for the selected account. CPA core setup test build.");
+        cpa.setOnClickListener(v -> { if (cur != null) CpaActivity.show(this, cur); });
+        LinearLayout.LayoutParams cpal = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cpal.topMargin = dp(12);
+        root.addView(cpa, cpal);
 
         // conversations card
         LinearLayout sc = new LinearLayout(this);
