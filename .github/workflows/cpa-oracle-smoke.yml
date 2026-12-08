@@ -1,0 +1,75 @@
+name: CPA source oracle (synthetic only)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [mobile-codex-api-plan]
+    paths: [.github/workflows/cpa-oracle-smoke.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpa-source-oracle-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  etag:
+    if: github.ref_name == 'mobile-codex-api-plan'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: auto
+    steps:
+      - name: Check out immutable upstream test source (no stored credentials)
+        uses: actions/checkout@v4
+        with:
+          repository: router-for-me/CLIProxyAPI
+          ref: 4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2
+          path: cpa-source
+          persist-credentials: false
+
+      - name: Set up upstream-required Go toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: cpa-source/go.mod
+          cache: false
+
+      - name: Verify source and exact original test
+        working-directory: cpa-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 4b6f627dd4bd86c76248fd5f3e1fbbc01545bdc2
+          grep -q '^func TestConfigV8ETagIfMatch(' internal/api/handlers/management/config_v8_etag_test.go
+          printf '%s\n' 'Scope: original synthetic config/ETag handler test only. Not Android, live auth or full API parity.'
+
+      - name: Compile test binary (no upstream test execution yet)
+        working-directory: cpa-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -c -o "$RUNNER_TEMP/cpa-config-oracle.test" ./internal/api/handlers/management
+
+      - name: Run original synthetic test with network disabled except loopback
+        working-directory: cpa-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          home=$(mktemp -d "$RUNNER_TEMP/cpa-test-home.XXXXXX")
+          scratch=$(mktemp -d "$RUNNER_TEMP/cpa-test-tmp.XXXXXX")
+          # Dependency download/compilation is complete. Test runtime has no external
+          # network, inherited account environment, signing secrets or stored checkout token.
+          # Failure to create the network namespace is a failure, never a networked fallback.
+          sudo unshare --net -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+            HOME="$home" TMPDIR="$scratch" \
+            /bin/sh -ec 'ip link set lo up; exec "$1" -test.run "^TestConfigV8ETagIfMatch$" -test.count=1 -test.timeout=90s -test.v' \
+            cpa-oracle "$RUNNER_TEMP/cpa-config-oracle.test"
+
+      - name: State evidence boundary
+        if: success()
+        shell: bash
+        run: |
+          printf '%s\n' 'PASS: pinned original synthetic handler ETag test only.'
+          printf '%s\n' 'NOT PROVEN: Android/proot startup, app transport, real OAuth, UI, isolation or full source parity.'
