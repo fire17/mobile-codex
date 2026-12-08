@@ -1,22 +1,26 @@
 package dev.mobilecodex;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.regex.Pattern;
 
 /**
  * Bounded, redacted tail of the core's combined stdout/stderr (Tami AC121394: a failed start must
- * explain itself). Keeps only the last MAX_LINES lines, each capped; exact saved secrets, bcrypt
- * hashes, key=value secrets, JWT-shaped tokens and the host app-data prefix never leave this class.
+ * explain itself). Keeps only the last MAX_LINES redacted lines. Raw lines exceeding MAX_LINE_BYTES
+ * are omitted ENTIRELY: truncating first could expose a saved-secret prefix that exact redaction
+ * cannot match. Raw buffering is bounded and wiped on overflow/end; discard mode lasts until CR/LF
+ * or explicit EOF flush. Exact saved secrets, bcrypt hashes, key=value secrets, JWT-shaped tokens
+ * and the host app-data prefix are redacted before storage/rendering.
  * Pure Java: no Android, no network, no files.
  */
 final class CpaOutputTail {
     static final int MAX_LINES = 24, MAX_LINE_BYTES = 400, MAX_RENDER_CHARS = 2400;
+    static final String OVERLONG_LINE = "[overlong line omitted]";
     private static final Pattern ANSI = Pattern.compile("\u001B\\[[0-9;?]*[ -/]*[@-~]");
     private static final Pattern CONTROL = Pattern.compile("[\\x00-\\x08\\x0B-\\x1F\\x7F]");
     private static final Pattern BCRYPT = Pattern.compile("\\$2[abxy]?\\$\\d{2}\\$[./A-Za-z0-9]{20,60}");
@@ -27,7 +31,9 @@ final class CpaOutputTail {
     private final String[] secrets;
     private final String hostPrefix;
     private final ArrayDeque<String> lines = new ArrayDeque<>();
-    private final ByteArrayOutputStream current = new ByteArrayOutputStream();
+    private final byte[] current = new byte[MAX_LINE_BYTES];
+    private int currentSize;
+    private boolean overlong;
     private long totalLines;
 
     CpaOutputTail(String[] secrets, String hostPrefix) {
@@ -53,16 +59,24 @@ final class CpaOutputTail {
         for (int i = offset; i < offset + length; i++) {
             byte b = buffer[i];
             if (b == '\n' || b == '\r') { endLine(); continue; }
-            if (current.size() < MAX_LINE_BYTES) current.write(b);
+            if (overlong) continue;
+            if (currentSize == MAX_LINE_BYTES) {
+                // Forget the ENTIRE raw prefix, including any cut secret; never decode/redact it.
+                Arrays.fill(current, (byte) 0);
+                currentSize = 0;
+                overlong = true;
+            } else current[currentSize++] = b;
         }
     }
 
     synchronized void flush() { endLine(); }
 
     private void endLine() {
-        if (current.size() == 0) return;
-        String line = redact(new String(current.toByteArray(), StandardCharsets.UTF_8));
-        current.reset();
+        if (currentSize == 0 && !overlong) return;
+        String line = overlong ? OVERLONG_LINE : redact(new String(current, 0, currentSize, StandardCharsets.UTF_8));
+        Arrays.fill(current, 0, currentSize, (byte) 0);
+        currentSize = 0;
+        overlong = false;
         if (line.trim().isEmpty()) return;
         totalLines++;
         lines.addLast(line);

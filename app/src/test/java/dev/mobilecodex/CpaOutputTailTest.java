@@ -30,6 +30,8 @@ public class CpaOutputTailTest {
         String out = tail.render();
         assertTrue(out.startsWith("… 77 earlier lines omitted"));
         assertFalse(out.contains("line 76\n")); assertTrue(out.contains("line 99"));
+        assertEquals(CpaOutputTail.OVERLONG_LINE, tail.lines().get(CpaOutputTail.MAX_LINES - 1));
+        assertFalse(out.contains("xxxx")); // oversized line omitted, never a retained raw prefix
         for (String line : tail.lines()) assertTrue(line.length() <= CpaOutputTail.MAX_LINE_BYTES);
         assertTrue(out.length() <= CpaOutputTail.MAX_RENDER_CHARS + 1);
     }
@@ -38,6 +40,69 @@ public class CpaOutputTailTest {
         assertEquals("", tail.render());
         feed(tail, "exec: not found"); tail.flush();
         assertEquals("exec: not found", tail.render());
+    }
+    @Test public void secretCutAtRawLimitOmitsWholeLineRatherThanLeakingPrefix() {
+        String saved = "synthetic-sensitive-key-0123456789";
+        CpaOutputTail tail = new CpaOutputTail(new String[]{saved}, null);
+        feed(tail, "x".repeat(CpaOutputTail.MAX_LINE_BYTES - 5) + saved + "\n");
+        assertEquals(java.util.Collections.singletonList(CpaOutputTail.OVERLONG_LINE), tail.lines());
+        assertEquals(CpaOutputTail.OVERLONG_LINE, tail.render());
+        assertFalse(tail.render().contains(saved.substring(0, 5)));
+        assertFalse(tail.toString().contains(saved));
+    }
+    @Test public void chunkedOverflowWipesRawBufferAndDiscardsUntilNewline() throws Exception {
+        String saved = "synthetic-sensitive-key-0123456789";
+        CpaOutputTail tail = new CpaOutputTail(new String[]{saved}, null);
+        byte[] input = ("x".repeat(CpaOutputTail.MAX_LINE_BYTES - 5) + saved + " discarded").getBytes(StandardCharsets.UTF_8);
+        tail.accept(input, 0, CpaOutputTail.MAX_LINE_BYTES);
+        assertEquals("", tail.render()); // unfinished raw line never rendered
+        tail.accept(input, CpaOutputTail.MAX_LINE_BYTES, 1); // first excess byte invalidates ALL of it
+        java.lang.reflect.Field field = CpaOutputTail.class.getDeclaredField("current");
+        field.setAccessible(true);
+        byte[] bounded = (byte[]) field.get(tail);
+        assertEquals(CpaOutputTail.MAX_LINE_BYTES, bounded.length);
+        for (byte value : bounded) assertEquals(0, value); // no cut saved-secret prefix retained
+        for (int i = CpaOutputTail.MAX_LINE_BYTES + 1; i < input.length; i++) tail.accept(input, i, 1);
+        feed(tail, "\n");
+        assertEquals(CpaOutputTail.OVERLONG_LINE, tail.render());
+    }
+    @Test public void overlongFinalLineWithoutNewlineIsOmittedOnceOnFlush() {
+        String saved = "synthetic-sensitive-key-0123456789";
+        CpaOutputTail tail = new CpaOutputTail(new String[]{saved}, null);
+        feed(tail, "x".repeat(CpaOutputTail.MAX_LINE_BYTES - 2) + saved);
+        tail.flush(); tail.flush();
+        assertEquals(java.util.Collections.singletonList(CpaOutputTail.OVERLONG_LINE), tail.lines());
+        feed(tail, "next short line"); tail.flush();
+        assertEquals(java.util.Arrays.asList(CpaOutputTail.OVERLONG_LINE, "next short line"), tail.lines());
+    }
+    @Test public void carriageReturnAndLfRecoverNextShortLinesWithoutDuplicateMarkers() {
+        CpaOutputTail tail = new CpaOutputTail(null, null);
+        feed(tail, "x".repeat(CpaOutputTail.MAX_LINE_BYTES + 1) + "\r");
+        feed(tail, "\nshort one\r\nshort two\n"); tail.flush();
+        assertEquals(java.util.Arrays.asList(CpaOutputTail.OVERLONG_LINE, "short one", "short two"), tail.lines());
+    }
+    @Test public void exactRawByteLimitStillRetainsAndRedactsWholeLine() {
+        String saved = "synthetic-sensitive-key-0123456789";
+        CpaOutputTail tail = new CpaOutputTail(new String[]{saved}, null);
+        String prefix = "x".repeat(CpaOutputTail.MAX_LINE_BYTES - saved.getBytes(StandardCharsets.UTF_8).length);
+        feed(tail, prefix + saved + "\n");
+        assertEquals(prefix + "[key]", tail.render());
+        assertFalse(tail.render().contains(saved));
+    }
+    @Test public void captureChunkedUtf8AndEofWithoutNewlineOmitsEntireRawLine() throws Exception {
+        String saved = "synthetic-sensitive-秘密-key";
+        CpaOutputTail tail = new CpaOutputTail(new String[]{saved}, null);
+        byte[] bytes = ("x".repeat(CpaOutputTail.MAX_LINE_BYTES - 3) + saved).getBytes(StandardCharsets.UTF_8);
+        java.io.InputStream input = new java.io.ByteArrayInputStream(bytes) {
+            @Override public synchronized int read(byte[] buffer, int offset, int count) {
+                return super.read(buffer, offset, Math.min(7, count));
+            }
+        };
+        Thread capture = tail.capture(input, "synthetic-tail-capture");
+        capture.join(2000);
+        assertFalse(capture.isAlive());
+        assertEquals(java.util.Collections.singletonList(CpaOutputTail.OVERLONG_LINE), tail.lines());
+        assertEquals(CpaOutputTail.OVERLONG_LINE, tail.render());
     }
     @Test public void startDiagnosticNamesExitCodeOrHealthTimeout() {
         String exited = CpaRuntime.startDiagnostic(true, 1, "failed to load config: x");
