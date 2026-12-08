@@ -312,7 +312,10 @@ public final class CpaActivity extends Activity {
             case "RECOVERY_REQUIRED": status.setText("Setup needs attention"); break;
             default: status.setText("Local operation failed"); break;
         }
-        detail.setText(runtimeReason(snapshot.reason));
+        String why = runtimeReason(snapshot.reason);
+        // Tami AC121394: a failed start shows the core's own (redacted) last lines, selectable for copying.
+        detail.setText(snapshot.diagnostic.isEmpty() ? why : why + "\n\n" + snapshot.diagnostic);
+        detail.setTextIsSelectable(!snapshot.diagnostic.isEmpty());
         address.setText("OpenAI: http://127.0.0.1:" + localPort + "/v1\nClaude: http://127.0.0.1:" + localPort + "\nGemini: http://127.0.0.1:" + localPort + "/v1beta");
         keyState.setText(hasClientKey ? "Client key: •••••••• · saved locally, not shown" : "Client key: not created. Explicit setup is required.");
         primary.setText(recoveryRetry() ? "Retry connection check"
@@ -326,6 +329,9 @@ public final class CpaActivity extends Activity {
         if ("ISOLATION_REQUIRED".equals(reason)) return "Private Linux-user enforcement is required before this core can run.";
         if ("IDENTITY_UNVERIFIED".equals(reason)) return "The core started, but its identity wasn't confirmed, so it was stopped. Retrying starts it again and sends one check with the saved key.";
         if ("AUTH_REJECTED".equals(reason)) return "The core rejected the saved key, so it is stopped and automatic checks are paused. Retrying starts it again and sends one check with the saved key.";
+        if ("PROCESS_EXITED".equals(reason)) return "The core stopped by itself. Its last output is below.";
+        if ("START_FAILED".equals(reason)) return "The core didn't become ready, so it was stopped. Its last output is below.";
+        if ("TIMEOUT".equals(reason)) return "Starting took too long and was stopped. You can try again.";
         if ("STOP_FAILED".equals(reason)) return "The owned process did not stop cleanly. Review its status before trying again.";
         if ("PROFILE_CHANGED".equals(reason) || "INVALID_PROFILE".equals(reason)) return "The account changed. Return to the account screen.";
         if ("NONE".equals(reason)) return "Only this account's owned local process can be controlled here.";

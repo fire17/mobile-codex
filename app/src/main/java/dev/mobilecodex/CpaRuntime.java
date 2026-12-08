@@ -31,7 +31,12 @@ final class CpaRuntime {
         INSUFFICIENT_STORAGE, NETWORK, SERVICE_DENIED, TIMEOUT, PROCESS_EXITED }
     static final class Snapshot {
         final State state; final String reason; final int port;
-        Snapshot(State state, Reason reason, int port) { this.state = state; this.reason = reason.name(); this.port = port; }
+        /** Redacted, bounded tail of the core's own output for a failed start; "" otherwise. Never secrets. */
+        final String diagnostic;
+        Snapshot(State state, Reason reason, int port) { this(state, reason, port, ""); }
+        Snapshot(State state, Reason reason, int port, String diagnostic) {
+            this.state = state; this.reason = reason.name(); this.port = port; this.diagnostic = diagnostic == null ? "" : diagnostic;
+        }
         @Override public String toString() { return "CpaState[" + state.name() + "]"; }
     }
     interface Progress extends CpaInstall.Progress {}
@@ -224,22 +229,26 @@ final class CpaRuntime {
     private static void check(Context c, Profile p, CpaStore.Record r, Slot slot, long epoch, CpaInstall.Job job) throws IOException {
         if (!current(c, p, r, slot, epoch, job)) throw new IOException("cancelled");
     }
-    private static Snapshot publish(int n, Slot slot, State state, Reason reason, int port) {
+    private static Snapshot publish(int n, Slot slot, State state, Reason reason, int port) { return publish(n, slot, state, reason, port, ""); }
+    private static Snapshot publish(int n, Slot slot, State state, Reason reason, int port, String diagnostic) {
         synchronized (slot) {
             if (slots.get(n) != slot) return new Snapshot(State.CANCELLED, Reason.PROFILE_CHANGED, port);
             if (deleting(n)) { state = State.CANCELLED; reason = Reason.PROFILE_CHANGED; }
             if (slot.job != null && slot.job.cancelled() && (state == State.INSTALLED || state == State.RUNNING
                     || state == State.STARTING || state == State.INSTALLING)) { state = State.CANCELLED; reason = Reason.CANCELLED; }
-            Snapshot snapshot = new Snapshot(state, reason, port); slot.snapshot = snapshot;
+            Snapshot snapshot = new Snapshot(state, reason, port, diagnostic); slot.snapshot = snapshot;
             Listener target = listener;
             if (target != null) try { target.changed(n, snapshot); } catch (RuntimeException ignored) { /* observer cannot own process */ }
             return snapshot;
         }
     }
     private static Snapshot publishCurrent(Context c, Profile p, CpaStore.Record record, Slot slot, State state, Reason reason, int port) {
+        return publishCurrent(c, p, record, slot, state, reason, port, "");
+    }
+    private static Snapshot publishCurrent(Context c, Profile p, CpaStore.Record record, Slot slot, State state, Reason reason, int port, String diagnostic) {
         synchronized (Profile.class) {
             if (record == null || !CpaStore.isCurrent(c, p, record)) return new Snapshot(State.CANCELLED, Reason.PROFILE_CHANGED, port);
-            return publish(p.n, slot, state, reason, port);
+            return publish(p.n, slot, state, reason, port, diagnostic);
         }
     }
     static Snapshot recordServiceResult(Profile p, Snapshot result) { return recordServiceResult(p, null, result); }
@@ -253,7 +262,7 @@ final class CpaRuntime {
             if (expectedGeneration != null) slot.generation = expectedGeneration;
             if (result.state == State.RUNNING && !alive(slot.process))
                 return publish(p.n, slot, State.STOPPED, Reason.START_FAILED, port(p));
-            return publish(p.n, slot, result.state, Reason.valueOf(result.reason), port(p));
+            return publish(p.n, slot, result.state, Reason.valueOf(result.reason), port(p), result.diagnostic);
         }
     }
     static Snapshot install(Context context, Profile p, Progress progress) {
@@ -377,7 +386,9 @@ final class CpaRuntime {
             check(c, p, r, slot, epoch, job);
             process = bound(c, p, root, script, false).start(); job.process = process;
             synchronized (slot) { slot.process = process; slot.generation = r.generation; }
-            process.getOutputStream().close(); discard(process);
+            process.getOutputStream().close();
+            final CpaOutputTail tail = new CpaOutputTail(new String[]{r.managementKey, r.clientKey}, c.getApplicationInfo().dataDir);
+            final Thread drain = tail.capture(process.getInputStream(), "cpa-output-tail");
             final Process owned = process;
             final long verifyDeadline = deadline;
             // Unauthenticated readiness FIRST: no key, no management auth, no PENDING target mark.
@@ -404,8 +415,12 @@ final class CpaRuntime {
             if (reply == null) {
                 // Never ready: user cancel/deletion stays CANCELLED; otherwise no authenticated request was sent.
                 if (!job.timedOut) check(c, p, r, slot, epoch, job);
+                // Tami AC121394: tell an early exit (with its code + the core's last lines) from never-ready.
+                boolean exited = !alive(owned);
                 if (!stopExact(owned)) return publishCurrent(c, p, capturedRecord, slot, State.RECOVERY_REQUIRED, Reason.STOP_FAILED, port);
-                return publishCurrent(c, p, capturedRecord, slot, State.FAILED, Reason.START_FAILED, port);
+                drain.join(1000);
+                String why = startDiagnostic(exited, exited ? owned.exitValue() : 0, tail.render());
+                return publishCurrent(c, p, capturedRecord, slot, State.FAILED, exited ? Reason.PROCESS_EXITED : Reason.START_FAILED, port, why);
             }
             check(c, p, r, slot, epoch, job);
             if (!alive(owned) || !reply.ok() || reply.metadata == null || !r.serverId.equals(reply.metadata.serverId)) {
@@ -415,13 +430,27 @@ final class CpaRuntime {
             }
             Snapshot ready = publishCurrent(c, p, capturedRecord, slot, State.RUNNING, Reason.NONE, port);
             if (ready.state != State.RUNNING) { stopExact(owned); return ready; }
-            watch(p.n, port, slot, owned);
+            watch(p.n, port, slot, owned, tail, drain);
             return slot.snapshot;
         } catch (Exception failure) {
             if (process != null && !stopExact(process)) return publishCurrent(c, p, capturedRecord, slot, State.RECOVERY_REQUIRED, Reason.STOP_FAILED, port);
             return publishCurrent(c, p, capturedRecord, slot, job.cancelled() ? State.CANCELLED : State.RECOVERY_REQUIRED,
-                    job.timedOut ? Reason.TIMEOUT : job.cancelled() ? Reason.CANCELLED : safeReason(failure), port);
+                    job.timedOut ? Reason.TIMEOUT : job.cancelled() ? Reason.CANCELLED : safeReason(failure), port,
+                    "Start step failed: " + safeStep(failure));
         } finally { startTimeout.shutdownNow(); job.process = null; finish(slot, job); }
+    }
+    /** User-facing start failure text: exit code when it exited, then the core's redacted last lines. */
+    static String startDiagnostic(boolean exited, int exitCode, String tail) {
+        StringBuilder out = new StringBuilder(exited
+                ? "The core exited during startup (exit code " + exitCode + ")."
+                : "The core did not answer its health check within 15 seconds.");
+        out.append(tail == null || tail.isEmpty() ? "\nThe core printed no output." : "\nLast core output:\n" + tail);
+        return out.toString();
+    }
+    /** Only our own fixed internal step codes (IOException messages we throw); never a raw cause. */
+    static String safeStep(Exception failure) {
+        String m = failure == null ? null : failure.getMessage();
+        return m != null && m.matches("[a-z_]{1,40}") ? m : failure == null ? "unknown" : failure.getClass().getSimpleName();
     }
     interface ReadinessProbe { int status(int timeoutMs); }
     /**
@@ -463,14 +492,16 @@ final class CpaRuntime {
             return -1;
         } finally { if (h != null) h.disconnect(); }
     }
-    private static void watch(int n, int port, Slot slot, Process owned) {
+    private static void watch(int n, int port, Slot slot, Process owned, CpaOutputTail tail, Thread drain) {
         Thread watcher = new Thread(() -> {
-            try { owned.waitFor(); }
+            try { owned.waitFor(); drain.join(1000); }
             catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
             synchronized (slot) {
                 if (slot.process != owned) return;
                 slot.process = null;
-                publish(n, slot, State.STOPPED, Reason.PROCESS_EXITED, port);
+                String out = tail.render();
+                publish(n, slot, State.STOPPED, Reason.PROCESS_EXITED, port, "The core exited (exit code " + owned.exitValue() + ")."
+                        + (out.isEmpty() ? "" : "\nLast core output:\n" + out));
             }
         }, "cpa-owned-exit"); watcher.setDaemon(true); watcher.start();
     }
