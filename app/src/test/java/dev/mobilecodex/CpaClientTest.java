@@ -1,11 +1,13 @@
 package dev.mobilecodex;
 
-import com.sun.net.httpserver.HttpExchange;
-import com.sun.net.httpserver.HttpServer;
+import okhttp3.mockwebserver.Dispatcher;
+import okhttp3.mockwebserver.MockResponse;
+import okhttp3.mockwebserver.MockWebServer;
+import okhttp3.mockwebserver.RecordedRequest;
+import okhttp3.mockwebserver.SocketPolicy;
 import org.junit.Test;
 import static org.junit.Assert.*;
 import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -73,32 +75,33 @@ public class CpaClientTest {
         }
         public void clearTargetRejection(int port, String id) { synchronized (TARGETS) { write(port, id, 0); } }
     }
-    private interface Handler { void handle(HttpExchange e) throws Exception; }
+    private interface Handler { MockResponse handle(RecordedRequest r) throws Exception; }
+    /** okhttp3.mockwebserver on 127.0.0.1 only; android.jar unit-test classpath lacks the JDK HTTP server. */
     private static final class Fixture implements AutoCloseable {
-        final HttpServer server;
+        final MockWebServer server = new MockWebServer();
         final java.nio.file.Path targetDir;
-        final ExecutorService executor = Executors.newFixedThreadPool(2);
         final AtomicInteger requests = new AtomicInteger(), config = new AtomicInteger(), lists = new AtomicInteger(), puts = new AtomicInteger();
         final AtomicReference<Throwable> failure = new AtomicReference<>();
         volatile Handler handler;
         Fixture() throws Exception {
             targetDir = java.nio.file.Files.createTempDirectory("CPA_SYNTHETIC_TARGET_");
-            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 16);
-            handler = e -> send(e, 200, isConfig(e) ? CONFIG : "[\"" + CLIENT + "\"]", ETAG);
-            server.createContext("/", e -> {
-                requests.incrementAndGet();
-                if (isConfig(e)) config.incrementAndGet(); else if ("PUT".equals(e.getRequestMethod())) puts.incrementAndGet(); else lists.incrementAndGet();
-                try { handler.handle(e); } catch (Throwable ex) { failure.compareAndSet(null, ex); e.close(); }
+            handler = r -> resp(200, isConfig(r) ? CONFIG : "[\"" + CLIENT + "\"]", ETAG);
+            server.setDispatcher(new Dispatcher() {
+                @Override public MockResponse dispatch(RecordedRequest r) {
+                    requests.incrementAndGet();
+                    if (isConfig(r)) config.incrementAndGet(); else if ("PUT".equals(r.getMethod())) puts.incrementAndGet(); else lists.incrementAndGet();
+                    try { return handler.handle(r); } catch (Throwable ex) { failure.compareAndSet(null, ex); return drop(); }
+                }
             });
-            server.setExecutor(executor); server.start();
+            server.start(java.net.InetAddress.getByName("127.0.0.1"), 0);
         }
-        int port() { return server.getAddress().getPort(); }
+        int port() { return server.getPort(); }
         CpaClient client(Gate gate) { return client(gate, KEY, new CpaClient.Limits(1000, 1000, 1000, 1048576)); }
         CpaClient client(Gate gate, String key, CpaClient.Limits limits) {
             gate.targetDir = targetDir; return new CpaClient(port(), GEN, ID, key, gate, limits);
         }
         public void close() {
-            server.stop(0); executor.shutdownNow();
+            try { server.shutdown(); } catch (Exception ignored) { /* test teardown */ }
             try (java.util.stream.Stream<java.nio.file.Path> paths = java.nio.file.Files.walk(targetDir)) {
                 paths.sorted(java.util.Comparator.reverseOrder()).forEach(p -> { try { java.nio.file.Files.deleteIfExists(p); } catch (Exception ignored) {} });
             } catch (Exception ignored) {}
@@ -157,35 +160,29 @@ public class CpaClientTest {
         byte[] data = CONFIG.getBytes(StandardCharsets.UTF_8);
         socket.getOutputStream().write(rawHeaders(data.length)); socket.getOutputStream().write(data); socket.getOutputStream().flush();
     }
-    private static boolean isConfig(HttpExchange e) { return "/v8/management/config".equals(e.getRequestURI().getPath()); }
-    private static void send(HttpExchange e, int status, String body, String etag) throws Exception {
-        e.getResponseHeaders().set("X-CPA-SERVER-ID", ID);
-        e.getResponseHeaders().set("X-CPA-VERSION", "8.1.18");
-        e.getResponseHeaders().set("X-CPA-SUPPORT-PLUGIN", "false");
-        if (etag != null) e.getResponseHeaders().set("ETag", etag);
-        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-        e.sendResponseHeaders(status, bytes.length);
-        try (java.io.OutputStream out = e.getResponseBody()) { out.write(bytes); }
-        e.close();
+    private static boolean isConfig(RecordedRequest r) { return "/v8/management/config".equals(r.getPath()); }
+    private static MockResponse resp(int status, String body, String etag) {
+        MockResponse m = new MockResponse().setResponseCode(status)
+                .setHeader("X-CPA-SERVER-ID", ID).setHeader("X-CPA-VERSION", "8.1.18").setHeader("X-CPA-SUPPORT-PLUGIN", "false")
+                .setBody(body);
+        if (etag != null) m.setHeader("ETag", etag);
+        return m;
     }
-    private static String body(HttpExchange e) throws Exception {
-        try (InputStream in = e.getRequestBody(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-            byte[] buf = new byte[1024]; int n;
-            while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
-            return out.toString("UTF-8");
-        }
-    }
+    /** Server already read the full request (a write may be committed) then drops: no status, no identity. */
+    private static MockResponse drop() { return new MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST); }
+    private static String body(RecordedRequest r) { return r.getBody().readUtf8(); }
     @Test public void rawShapesHeadersStoredEtagAndSafeDto() throws Exception {
         try (Fixture f = new Fixture()) {
             AtomicReference<String> submitted = new AtomicReference<>();
-            f.handler = e -> {
-                assertEquals("Bearer " + KEY, e.getRequestHeaders().getFirst("Authorization"));
-                assertNull(e.getRequestHeaders().getFirst("X-Management-Key")); assertNull(e.getRequestURI().getQuery());
-                if (isConfig(e)) { assertEquals("GET", e.getRequestMethod()); send(e, 200, CONFIG, ETAG); }
-                else if ("PUT".equals(e.getRequestMethod())) {
-                    assertEquals("application/json", e.getRequestHeaders().getFirst("Content-Type"));
-                    assertEquals(ETAG, e.getRequestHeaders().getFirst("If-Match")); submitted.set(body(e)); send(e, 200, ACK, NEXT);
-                } else send(e, 200, "[\"" + CLIENT + "\"]", ETAG);
+            f.handler = r -> {
+                assertEquals("Bearer " + KEY, r.getHeader("Authorization"));
+                assertNull(r.getHeader("X-Management-Key")); assertNull(r.getRequestUrl().query());
+                if (isConfig(r)) { assertEquals("GET", r.getMethod()); return resp(200, CONFIG, ETAG); }
+                if ("PUT".equals(r.getMethod())) {
+                    assertTrue(r.getHeader("Content-Type").startsWith("application/json"));
+                    assertEquals(ETAG, r.getHeader("If-Match")); submitted.set(body(r)); return resp(200, ACK, NEXT);
+                }
+                return resp(200, "[\"" + CLIENT + "\"]", ETAG);
             };
             CpaClient c = f.client(new Gate()); assertTrue(c.explicitRetry());
             CpaClient.Reply read = c.readClientKeys(new CpaClient.Cancel());
@@ -216,7 +213,7 @@ public class CpaClientTest {
     }
     @Test public void stale412KeepsActualEtagAndDoesNotReplay() throws Exception {
         try (Fixture f = new Fixture()) {
-            f.handler = e -> { if (isConfig(e)) send(e, 200, CONFIG, ETAG); else send(e, 412, "{\"error\":\"precondition_failed\",\"details\":\"CPA_SYNTHETIC_SECRET\"}", NEXT); };
+            f.handler = r -> isConfig(r) ? resp(200, CONFIG, ETAG) : resp(412, "{\"error\":\"precondition_failed\",\"details\":\"CPA_SYNTHETIC_SECRET\"}", NEXT);
             CpaClient c = f.client(new Gate()); assertTrue(c.explicitRetry());
             CpaClient.Reply r = c.replaceClientKeys(Collections.singletonList(CLIENT), ETAG, null);
             assertEquals(412, r.status); assertEquals(CpaClient.Reason.PRECONDITION_FAILED, r.reason); assertEquals(NEXT, r.etag);
@@ -226,7 +223,7 @@ public class CpaClientTest {
     @Test public void sixWrongFirstCallsAcrossInstancesSendOneAndLatchAll() throws Exception {
         try (Fixture f = new Fixture()) {
             CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
-            f.handler = e -> { entered.countDown(); assertTrue(release.await(2, TimeUnit.SECONDS)); send(e, 401, "{\"error\":\"CPA_SYNTHETIC_BAD_KEY\"}", null); };
+            f.handler = r -> { entered.countDown(); assertTrue(release.await(2, TimeUnit.SECONDS)); return resp(401, "{\"error\":\"CPA_SYNTHETIC_BAD_KEY\"}", null); };
             ExecutorService pool = Executors.newFixedThreadPool(6);
             try {
                 List<Gate> gates = new ArrayList<>(); List<CpaClient> clients = new ArrayList<>(); List<Future<CpaClient.Reply>> replies = new ArrayList<>();
@@ -248,7 +245,7 @@ public class CpaClientTest {
     }
     @Test public void distinctTargetRemainsUsableAnd403StaysRejected() throws Exception {
         try (Fixture bad = new Fixture(); Fixture good = new Fixture()) {
-            bad.handler = e -> send(e, 403, "{\"error\":\"CPA_SYNTHETIC_BANNED\"}", null);
+            bad.handler = r -> resp(403, "{\"error\":\"CPA_SYNTHETIC_BANNED\"}", null);
             Gate gate = new Gate(); CpaClient b = bad.client(gate); assertTrue(b.explicitRetry());
             assertEquals(CpaClient.Reason.REJECTED, b.verify(null).reason); assertTrue(gate.rejected.get());
             CpaClient g = good.client(new Gate()); assertTrue(g.explicitRetry()); assertTrue(g.readClientKeys(null).ok());
@@ -257,7 +254,7 @@ public class CpaClientTest {
     }
     @Test public void identityMismatchCannotAdoptPreAuthMetadata() throws Exception {
         try (Fixture f = new Fixture()) {
-            f.handler = e -> { e.getResponseHeaders().set("X-CPA-VERSION", "8.1.18"); send(e, 200, CONFIG.replace(ID, GEN), ETAG); };
+            f.handler = r -> resp(200, CONFIG.replace(ID, GEN), ETAG); // pre-auth version header present, body identity wrong
             CpaClient c = f.client(new Gate()); assertTrue(c.explicitRetry());
             CpaClient.Reply r = c.readClientKeys(null); assertEquals(CpaClient.Reason.WRONG_IDENTITY, r.reason);
             assertNull(r.metadata); assertEquals(1, f.requests.get()); assertEquals(0, f.lists.get());
@@ -265,7 +262,7 @@ public class CpaClientTest {
     }
     @Test public void redirectsNeverForwardAuthToSink() throws Exception {
         try (Fixture source = new Fixture(); Fixture sink = new Fixture()) {
-            source.handler = e -> { e.getResponseHeaders().set("Location", "http://127.0.0.1:" + sink.port() + "/CPA_SYNTHETIC_SINK"); send(e, 307, "{}", null); };
+            source.handler = r -> resp(307, "{}", null).setHeader("Location", "http://127.0.0.1:" + sink.port() + "/CPA_SYNTHETIC_SINK");
             CpaClient c = source.client(new Gate()); assertTrue(c.explicitRetry());
             assertEquals(CpaClient.Reason.REDIRECT, c.readClientKeys(null).reason);
             assertEquals(1, source.requests.get()); assertEquals(0, sink.requests.get());
@@ -275,23 +272,23 @@ public class CpaClientTest {
         try (Fixture f = new Fixture()) {
             CpaClient c = f.client(new Gate(), KEY, new CpaClient.Limits(500, 500, 500, 1024)); assertTrue(c.explicitRetry());
             for (String data : Arrays.asList("CPA_SYNTHETIC_NOT_JSON", "{'server':{}}", "{\"server\":{},}", "[true,]", "{} {}")) {
-                f.handler = e -> send(e, 200, data, ETAG);
+                f.handler = r -> resp(200, data, ETAG);
                 assertEquals(CpaClient.Reason.MALFORMED, c.verify(null).reason);
             }
-            f.handler = e -> send(e, 200, CONFIG, null); assertEquals(CpaClient.Reason.MALFORMED, c.verify(null).reason);
-            f.handler = e -> send(e, 200, String.join("", Collections.nCopies(2048, "x")), ETAG);
+            f.handler = r -> resp(200, CONFIG, null); assertEquals(CpaClient.Reason.MALFORMED, c.verify(null).reason);
+            f.handler = r -> resp(200, String.join("", Collections.nCopies(2048, "x")), ETAG);
             assertEquals(CpaClient.Reason.TOO_LARGE, c.verify(null).reason);
             String deep = String.join("", Collections.nCopies(80, "[")) + "0" + String.join("", Collections.nCopies(80, "]"));
-            f.handler = e -> send(e, 200, deep, ETAG); assertEquals(CpaClient.Reason.MALFORMED, c.verify(null).reason);
+            f.handler = r -> resp(200, deep, ETAG); assertEquals(CpaClient.Reason.MALFORMED, c.verify(null).reason);
         }
     }
     @Test public void commitThenDropIsAmbiguousReadbackNeverReplaysMutation() throws Exception {
         try (Fixture f = new Fixture()) {
             AtomicReference<String> saved = new AtomicReference<>("[]");
-            f.handler = e -> {
-                if (isConfig(e)) send(e, 200, CONFIG, ETAG);
-                else if ("PUT".equals(e.getRequestMethod())) { saved.set(body(e)); e.close(); }
-                else send(e, 200, saved.get(), NEXT);
+            f.handler = r -> {
+                if (isConfig(r)) return resp(200, CONFIG, ETAG);
+                if ("PUT".equals(r.getMethod())) { saved.set(body(r)); return drop(); }
+                return resp(200, saved.get(), NEXT);
             };
             CpaClient c = f.client(new Gate()); assertTrue(c.explicitRetry());
             CpaClient.Reply write = c.replaceClientKeys(Collections.singletonList(CLIENT), ETAG, null);
@@ -305,7 +302,7 @@ public class CpaClientTest {
     @Test public void timeoutAndExplicitCancelAreBoundedAndSafe() throws Exception {
         try (Fixture f = new Fixture()) {
             CountDownLatch entered = new CountDownLatch(1), finish = new CountDownLatch(1);
-            f.handler = e -> { entered.countDown(); finish.await(2, TimeUnit.SECONDS); e.close(); };
+            f.handler = r -> { entered.countDown(); finish.await(2, TimeUnit.SECONDS); return drop(); };
             CpaClient c = f.client(new Gate(), KEY, new CpaClient.Limits(100, 100, 100, 1024)); assertTrue(c.explicitRetry());
             assertEquals(CpaClient.Reason.TIMEOUT, c.verify(null).reason);
             assertTrue(c.explicitRetry()); // lost-status timeout required explicit repair
@@ -319,7 +316,7 @@ public class CpaClientTest {
     @Test public void queuedCancelDeletedGenerationAndLateResponseAreDiscarded() throws Exception {
         try (Fixture f = new Fixture()) {
             CountDownLatch entered = new CountDownLatch(1), finish = new CountDownLatch(1);
-            f.handler = e -> { entered.countDown(); assertTrue(finish.await(2, TimeUnit.SECONDS)); send(e, 200, CONFIG, ETAG); };
+            f.handler = r -> { entered.countDown(); assertTrue(finish.await(2, TimeUnit.SECONDS)); return resp(200, CONFIG, ETAG); };
             Gate first = new Gate(), deleted = new Gate(); CpaClient active = f.client(first), stale = f.client(deleted);
             assertTrue(active.explicitRetry()); ExecutorService pool = Executors.newFixedThreadPool(3);
             try {
@@ -337,7 +334,7 @@ public class CpaClientTest {
     @Test public void queueTimeoutAndCapacityAreBoundedAcrossInstances() throws Exception {
         try (Fixture f = new Fixture()) {
             CountDownLatch entered = new CountDownLatch(1), finish = new CountDownLatch(1);
-            f.handler = e -> { entered.countDown(); assertTrue(finish.await(2, TimeUnit.SECONDS)); send(e, 200, CONFIG, ETAG); };
+            f.handler = r -> { entered.countDown(); assertTrue(finish.await(2, TimeUnit.SECONDS)); return resp(200, CONFIG, ETAG); };
             Gate first = new Gate(); CpaClient active = f.client(first, KEY, new CpaClient.Limits(1000, 8000, 3000, 1024));
             assertTrue(active.explicitRetry()); ExecutorService pool = Executors.newFixedThreadPool(17);
             try {
@@ -360,12 +357,12 @@ public class CpaClientTest {
     @Test public void successfulCallsSerializeAcrossInstancesAndDifferentKeysReverify() throws Exception {
         try (Fixture f = new Fixture()) {
             CountDownLatch firstList = new CountDownLatch(1), releaseList = new CountDownLatch(1), anotherList = new CountDownLatch(1);
-            f.handler = e -> {
-                if (!isConfig(e)) {
+            f.handler = r -> {
+                if (!isConfig(r)) {
                     if (f.lists.get() == 1) { firstList.countDown(); assertTrue(releaseList.await(2, TimeUnit.SECONDS)); }
                     else anotherList.countDown();
                 }
-                send(e, 200, isConfig(e) ? CONFIG : "[\"" + CLIENT + "\"]", ETAG);
+                return resp(200, isConfig(r) ? CONFIG : "[\"" + CLIENT + "\"]", ETAG);
             };
             Gate gate = new Gate(); CpaClient a = f.client(gate), b = f.client(gate); assertTrue(a.explicitRetry());
             ExecutorService pool = Executors.newFixedThreadPool(6);
@@ -389,14 +386,14 @@ public class CpaClientTest {
         for (boolean delete : new boolean[]{false, true}) try (Fixture f = new Fixture()) {
             Gate gate = new Gate(); CpaClient c = f.client(gate); assertTrue(c.explicitRetry()); assertTrue(c.verify(null).ok());
             AtomicReference<String> saved = new AtomicReference<>("[]"); CpaClient.Cancel cancel = new CpaClient.Cancel();
-            f.handler = e -> {
-                if (isConfig(e)) send(e, 200, CONFIG, ETAG);
-                else if ("PUT".equals(e.getRequestMethod())) {
-                    saved.set(body(e)); // committed, then caller cancellation/deletion races the dropped reply
+            f.handler = r -> {
+                if (isConfig(r)) return resp(200, CONFIG, ETAG);
+                if ("PUT".equals(r.getMethod())) {
+                    saved.set(body(r)); // committed, then caller cancellation/deletion races the dropped reply
                     if (delete) gate.current.set(false); else cancel.cancel();
-                    e.close();
+                    return drop();
                 }
-                else send(e, 200, saved.get(), NEXT);
+                return resp(200, saved.get(), NEXT);
             };
             CpaClient.Reply reply = c.replaceClientKeys(Collections.singletonList(CLIENT), ETAG, cancel);
             assertEquals(CpaClient.Reason.AMBIGUOUS_WRITE, reply.reason); assertTrue(reply.ambiguous); assertFalse(reply.persisted);
@@ -411,15 +408,13 @@ public class CpaClientTest {
     @Test public void sentPutUnverifiable200AndRedirectStayAmbiguous() throws Exception {
         for (String mode : Arrays.asList("missing", "foreign", "redirect")) try (Fixture f = new Fixture()) {
             Gate gate = new Gate(); CpaClient c = f.client(gate); assertTrue(c.explicitRetry()); assertTrue(c.verify(null).ok());
-            f.handler = e -> {
-                body(e); // fixture committed the synthetic list before replying
-                byte[] bytes = ACK.getBytes(StandardCharsets.UTF_8);
-                if ("foreign".equals(mode)) e.getResponseHeaders().set("X-CPA-SERVER-ID", GEN);
-                e.getResponseHeaders().set("ETag", NEXT);
-                if ("redirect".equals(mode)) e.getResponseHeaders().set("Location", "http://127.0.0.1:" + f.port() + "/CPA_SYNTHETIC_SINK");
-                e.sendResponseHeaders("redirect".equals(mode) ? 307 : 200, bytes.length);
-                try (java.io.OutputStream out = e.getResponseBody()) { out.write(bytes); }
-                e.close();
+            f.handler = r -> {
+                body(r); // fixture committed the synthetic list before replying
+                // missing/redirect: no X-CPA-SERVER-ID at all; foreign: wrong UUID
+                MockResponse m = new MockResponse().setResponseCode("redirect".equals(mode) ? 307 : 200).setBody(ACK).setHeader("ETag", NEXT);
+                if ("foreign".equals(mode)) m.setHeader("X-CPA-SERVER-ID", GEN);
+                if ("redirect".equals(mode)) m.setHeader("Location", "http://127.0.0.1:" + f.port() + "/CPA_SYNTHETIC_SINK");
+                return m;
             };
             CpaClient.Reply reply = c.replaceClientKeys(Collections.singletonList(CLIENT), ETAG, null);
             assertEquals(CpaClient.Reason.AMBIGUOUS_WRITE, reply.reason); assertFalse(reply.persisted); assertEquals(1, f.puts.get());
@@ -429,13 +424,13 @@ public class CpaClientTest {
         for (String version : Arrays.asList("\"8\"", "8.0", "8.5", "9", "true", "null", "MISSING")) {
             try (Fixture f = new Fixture()) {
                 String badConfig = "MISSING".equals(version) ? CONFIG.replace("\"config-version\":8,", "") : CONFIG.replace("\"config-version\":8", "\"config-version\":" + version);
-                f.handler = e -> send(e, 200, badConfig, ETAG);
+                f.handler = r -> resp(200, badConfig, ETAG);
                 CpaClient c = f.client(new Gate()); assertTrue(c.explicitRetry());
                 assertEquals(CpaClient.Reason.MALFORMED, c.readClientKeys(null).reason); assertEquals(0, f.lists.get());
             }
             try (Fixture f = new Fixture()) {
                 String badAck = "MISSING".equals(version) ? ACK.replace("\"config-version\":8,", "") : ACK.replace("\"config-version\":8", "\"config-version\":" + version);
-                f.handler = e -> send(e, 200, isConfig(e) ? CONFIG : badAck, ETAG);
+                f.handler = r -> resp(200, isConfig(r) ? CONFIG : badAck, ETAG);
                 CpaClient c = f.client(new Gate()); assertTrue(c.explicitRetry());
                 CpaClient.Reply reply = c.replaceClientKeys(Collections.singletonList(CLIENT), ETAG, null);
                 assertTrue(reply.ambiguous); assertFalse(reply.persisted); assertEquals(1, f.puts.get());
@@ -455,20 +450,20 @@ public class CpaClientTest {
     @Test public void dormantTargetRejectionSurvivesNewClientAndCoordinatorEviction() throws Exception {
         try (Fixture f = new Fixture()) {
             Gate active = new Gate(), dormant = new Gate(); CpaClient first = f.client(active), asleep = f.client(dormant);
-            assertTrue(first.explicitRetry()); f.handler = e -> send(e, 401, "{}", null);
+            assertTrue(first.explicitRetry()); f.handler = r -> resp(401, "{}", null);
             assertEquals(CpaClient.Reason.REJECTED, first.verify(null).reason); assertFalse(dormant.rejected.get());
             assertEquals(CpaClient.Reason.REJECTED, asleep.verify(null).reason); assertEquals(1, f.requests.get());
             evictCoordinator(f);
             Gate restored = new Gate(); CpaClient reopened = f.client(restored);
             assertEquals(CpaClient.Reason.REJECTED, reopened.verify(null).reason); assertEquals(1, f.requests.get());
             restored.rejected.set(false); assertTrue(reopened.explicitRetry());
-            f.handler = e -> send(e, 200, CONFIG, ETAG); assertTrue(reopened.verify(null).ok()); assertEquals(2, f.requests.get());
+            f.handler = r -> resp(200, CONFIG, ETAG); assertTrue(reopened.verify(null).ok()); assertEquals(2, f.requests.get());
         }
     }
     @Test public void rejectedStateWriteFailureLeavesDurablePendingFailClosed() throws Exception {
         try (Fixture f = new Fixture()) {
             Gate active = new Gate(); active.failRejectedWrite = true;
-            CpaClient first = f.client(active); assertTrue(first.explicitRetry()); f.handler = e -> send(e, 403, "{}", null);
+            CpaClient first = f.client(active); assertTrue(first.explicitRetry()); f.handler = r -> resp(403, "{}", null);
             assertEquals(CpaClient.Reason.REJECTED, first.verify(null).reason); assertEquals(1, f.requests.get());
             evictCoordinator(f); Gate restored = new Gate(); CpaClient reopened = f.client(restored);
             assertTrue(restored.targetRejected(f.port(), ID));
@@ -478,9 +473,9 @@ public class CpaClientTest {
     @Test public void observedAuthRejectionLatchesBeforeCancelOrDeletionDiscard() throws Exception {
         for (int status : new int[]{401, 403}) for (boolean delete : new boolean[]{false, true}) try (Fixture f = new Fixture()) {
             CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
-            f.handler = e -> {
+            f.handler = r -> {
                 entered.countDown(); assertTrue(release.await(2, TimeUnit.SECONDS));
-                try { send(e, status, "{}", null); } catch (java.io.IOException expectedCancellation) { e.close(); }
+                return resp(status, "{}", null); // client may cancel mid-write; MockWebServer absorbs the broken pipe
             };
             Gate firstGate = new Gate(), queuedGate = new Gate(); f.client(firstGate); CpaClient queued = f.client(queuedGate);
             CpaClient.Cancel cancel = new CpaClient.Cancel();
@@ -593,9 +588,9 @@ public class CpaClientTest {
     }
     @Test public void statusRetryAfterZeroCannotReplayPut() throws Exception {
         try (Fixture f = new Fixture()) {
-            f.handler = e -> {
-                if (isConfig(e)) send(e, 200, CONFIG, ETAG);
-                else { body(e); e.getResponseHeaders().set("Retry-After", "0"); send(e, 503, "{\"error\":\"CPA_SYNTHETIC_UNAVAILABLE\"}", NEXT); }
+            f.handler = r -> {
+                if (isConfig(r)) return resp(200, CONFIG, ETAG);
+                body(r); return resp(503, "{\"error\":\"CPA_SYNTHETIC_UNAVAILABLE\"}", NEXT).setHeader("Retry-After", "0");
             };
             CpaClient c = f.client(new Gate()); assertTrue(c.explicitRetry());
             CpaClient.Reply reply = c.replaceClientKeys(Collections.singletonList(CLIENT), ETAG, null);

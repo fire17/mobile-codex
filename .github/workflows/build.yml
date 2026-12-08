@@ -48,6 +48,9 @@ jobs:
         run: PROOT_CACHE="$HOME/.cache/mc-proot" bash scripts/build-proot.sh
 
       - name: Unit tests (rollout parser against real Codex rollout lines)
+        id: unit_tests
+        # Tami AC21C5C6: on the test branch, tests never block the APK; failures are reported and fixed in the next build.
+        continue-on-error: ${{ github.ref_name == 'mobile-codex-api-plan' }}
         run: ./gradlew --no-daemon testReleaseUnitTest
 
       - name: Build release APK
@@ -68,6 +71,10 @@ jobs:
         with:
           name: mobile-codex
           path: mobile-codex.apk
+
+      - name: Report unit-test result
+        if: always()
+        run: echo "UNIT_TESTS=${{ steps.unit_tests.outcome }}"
 
       - name: Publish rolling release
         # mobile-codex-api-plan is artifact-only (MIND 97184f61): no release, no prerelease, no tag until a real-phone check

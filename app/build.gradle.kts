@@ -66,6 +66,7 @@ dependencies {
     // JVM unit tests (RolloutParserTest): the real org.json, since android.jar only ships stubs
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 }
 
 tasks.withType<Test>().configureEach {
