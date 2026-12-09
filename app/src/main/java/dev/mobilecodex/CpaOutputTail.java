@@ -30,6 +30,10 @@ final class CpaOutputTail {
     private static final Pattern ASSIGNED = Pattern.compile(
             "(?i)(token|secret|password|passwd|bearer|authorization|api[-_]?key|secret[-_]?key)(\"?\\s*[=:]\\s*\"?)[^\\s\",}]+");
     private static final Pattern JWT = Pattern.compile("ey[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]+\\.?[A-Za-z0-9_-]*");
+    /** MIND 72b3cb16: an auth scheme's credential ("Bearer abc", "Basic abc"), API keys, and tokens in URLs. */
+    private static final Pattern SCHEME = Pattern.compile("(?i)\\b(bearer|basic|token)\\s+[A-Za-z0-9._~+/=-]{6,}");
+    private static final Pattern API_KEY = Pattern.compile("\\b(sk|rk|pk|ghp|gho|ghs|github_pat|xox[abp])[-_][A-Za-z0-9._-]{6,}");
+    private static final Pattern URL_SECRET = Pattern.compile("(?i)([?&](?:access_token|token|key|api_key|apikey|code|sig|signature|secret|password)=)[^&\\s\"']+");
 
     private final String[] secrets;
     private final String hostPrefix;
@@ -121,6 +125,10 @@ final class CpaOutputTail {
         out = CONTROL.matcher(out).replaceAll("");
         for (String secret : secrets) out = out.replace(secret, "[key]");
         out = BCRYPT.matcher(out).replaceAll("[hash]");
+        // Credentials after an auth scheme first: ASSIGNED would otherwise eat "Bearer" and leave its token.
+        out = SCHEME.matcher(out).replaceAll("$1 [redacted]");
+        out = API_KEY.matcher(out).replaceAll("[key]");
+        out = URL_SECRET.matcher(out).replaceAll("$1[redacted]");
         out = ASSIGNED.matcher(out).replaceAll("$1$2[redacted]");
         out = JWT.matcher(out).replaceAll("[token]");
         if (hostPrefix != null) out = out.replace(hostPrefix, "<app>");

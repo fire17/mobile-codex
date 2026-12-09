@@ -69,6 +69,14 @@ final class GenieDiagnostics {
         return new JSONObject().put("ok", true).put("lines", new JSONArray(sent));
     }
 
+    /** MIND 72b3cb16: a second redaction pass in the reply, independent of the one before writing. */
+    static java.util.List<String> redactAgain(java.util.List<String> lines) {
+        CpaOutputTail pass = new CpaOutputTail(null, null);
+        java.util.List<String> out = new java.util.ArrayList<>(lines.size());
+        for (String line : lines) out.add(Diagnostics.redact(pass.redact(line)));
+        return out;
+    }
+
     /** One run's complete redacted core output (0 = newest), read-only. */
     static JSONObject coreLog(Context c, int account, int run, int lines, boolean head) throws Exception {
         if (account < 1) return new JSONObject().put("error", "bad account");
@@ -78,6 +86,6 @@ final class GenieDiagnostics {
         if (run < 0 || run >= runs.size()) return new JSONObject().put("ok", true).put("runs", names).put("lines", new JSONArray());
         java.io.File f = runs.get(run);
         return new JSONObject().put("ok", true).put("runs", names).put("file", f.getName()).put("size", f.length())
-                .put("lines", new JSONArray(CpaCoreLog.read(f, lines, head)));
+                .put("lines", new JSONArray(redactAgain(CpaCoreLog.read(f, lines, head))));
     }
 }

@@ -104,6 +104,31 @@ public class CpaOutputTailTest {
         assertEquals(java.util.Collections.singletonList(CpaOutputTail.OVERLONG_LINE), tail.lines());
         assertEquals(CpaOutputTail.OVERLONG_LINE, tail.render());
     }
+    @Test public void coreLogSecretsDieInBothRedactionPasses() {
+        String bearer = "Zx9Fq2Lm7Rt4Vb8Nc1Kd";
+        String sk = "s" + "k-" + "proj-AbCdEf123456GhIjKl"; // synthetic; split so the repo secret scan never matches
+        String jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl";
+        String[] raw = {
+                "upstream request header Authorization: Bearer " + bearer,
+                "authorization=Bearer " + bearer,
+                "using api key " + sk + " for codex",
+                "codex token " + jwt,
+                "GET https://chatgpt.com/backend?access_token=" + bearer + "&x=1",
+        };
+        CpaOutputTail writer = new CpaOutputTail(null, null);
+        for (String line : raw) {
+            String written = writer.redact(line);                                   // pass 1: before disk
+            String replied = GenieDiagnostics.redactAgain(java.util.Collections.singletonList(written)).get(0); // pass 2: reply
+            for (String secret : new String[]{bearer, sk, jwt}) {
+                assertFalse(line + " -> " + written, written.contains(secret));
+                assertFalse(line + " -> " + replied, replied.contains(secret));
+            }
+            // pass 2 alone (as if pass 1 had missed it) must also kill it
+            String direct = GenieDiagnostics.redactAgain(java.util.Collections.singletonList(line)).get(0);
+            for (String secret : new String[]{bearer, sk, jwt}) assertFalse(line + " -> " + direct, direct.contains(secret));
+        }
+        assertEquals("core started on port 18318", writer.redact("core started on port 18318")); // plain lines intact
+    }
     @Test public void renderWithHeadKeepsTheCrashStartAndEnd() {
         CpaOutputTail tail = new CpaOutputTail(null, null);
         StringBuilder b = new StringBuilder();
