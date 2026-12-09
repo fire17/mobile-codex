@@ -59,8 +59,10 @@ public class CpaProviderEditsTest {
         CpaProviderGroups base = codex();
         fails(CpaProviderEdits.Code.BLANK_NAME, () -> CpaProviderEdits.renameGroup(base, 0, "   "));
         fails(CpaProviderEdits.Code.BLANK_NAME, () -> CpaProviderEdits.renameGroup(base, 0, "CPA_SYNTHETIC\nNAME"));
-        for (String url : new String[]{"ftp://synthetic.invalid", "synthetic.invalid", "https://", "https://CPA_SYNTHETIC host", "https://x\u0000"})
+        for (String url : new String[]{"ftp://synthetic.invalid", "synthetic.invalid", "https://", "https://CPA_SYNTHETIC host", "https://x\u0001y"})
             fails(CpaProviderEdits.Code.INVALID_URL, () -> CpaProviderEdits.setBaseUrl(base, 0, url));
+        // trim() strips edge whitespace/control chars, so a padded valid URL is accepted cleaned, not rejected.
+        assertEquals("https://x", CpaProviderEdits.setBaseUrl(base, 0, " https://x\u0000 ").export().getJSONObject(0).getString("base-url"));
         fails(CpaProviderEdits.Code.BLANK_KEY, () -> CpaProviderEdits.addKey(base, 0, "  "));
         fails(CpaProviderEdits.Code.INVALID_KEY, () -> CpaProviderEdits.addKey(base, 0, "CPA_SYNTHETIC KEY"));
         fails(CpaProviderEdits.Code.DUPLICATE_KEY, () -> CpaProviderEdits.addKey(base, 0, "CPA_SYNTHETIC_KEY_0001"));
