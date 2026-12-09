@@ -867,4 +867,44 @@ public class CpaClientTest {
             assertFalse(CpaProviderOverview.configSection(family).isEmpty());
         assertEquals("openai-compatibility", CpaProviderOverview.configSection(CpaProviderRules.Family.OPENAI));
     }
+
+    @Test public void settingsReadAndExactEtagScalarPutRoundTrip() throws Exception {
+        try (Fixture f = new Fixture()) {
+            String config = new org.json.JSONObject(CONFIG).put("routing", new org.json.JSONObject()
+                    .put("retry", new org.json.JSONObject().put("request-retry", 2))).toString();
+            AtomicReference<String> path = new AtomicReference<>(), sent = new AtomicReference<>();
+            f.handler = r -> {
+                if (isConfig(r)) return resp(200, config, ETAG);
+                assertEquals("PUT", r.getMethod()); assertEquals(ETAG, r.getHeader("If-Match"));
+                path.set(r.getPath()); sent.set(body(r)); return resp(200, ACK, NEXT);
+            };
+            CpaClient c = f.client(new Gate()); assertTrue(c.explicitRetry());
+            CpaClient.Reply read = c.readSettings(null);
+            assertTrue(read.ok()); assertEquals(ETAG, read.etag); assertNotNull(read.settings);
+            assertEquals(2L, read.settings.value(CpaSettings.Setting.REQUEST_RETRY));
+            assertNull(read.groups); assertNull(read.providers);
+            CpaClient.Reply write = c.replaceSetting(CpaSettings.integer(CpaSettings.Setting.REQUEST_RETRY, "5"), read.etag, null);
+            assertEquals(CpaClient.Reason.PERSISTED_RUNTIME_UNVERIFIED, write.reason); assertEquals(NEXT, write.etag);
+            assertEquals("/v8/management/config/routing/retry/request-retry", path.get()); assertEquals("5", sent.get());
+            c.replaceSetting(CpaSettings.bool(CpaSettings.Setting.DEBUG, true), NEXT, null);
+            assertEquals("/v8/management/config/observability/logs/debug", path.get()); assertEquals("true", sent.get());
+            assertEquals(2, f.puts.get());
+            assertFalse((read + " " + read.settings + " " + write).contains("CPA_SYNTHETIC"));
+        }
+    }
+    @Test public void settingsUnsafeEtagDispatchesZeroAndStale412IsNotReplayed() throws Exception {
+        try (Fixture f = new Fixture()) {
+            CpaClient c = f.client(new Gate());
+            CpaSettings.Change change = CpaSettings.bool(CpaSettings.Setting.DEBUG, true);
+            for (String etag : Arrays.asList(null, "", "*", "W/" + ETAG, ETAG + ", " + NEXT))
+                assertEquals(CpaClient.Reason.BAD_INPUT, c.replaceSetting(change, etag, null).reason);
+            assertEquals(CpaClient.Reason.BAD_INPUT, c.replaceSetting(null, ETAG, null).reason);
+            assertEquals(0, f.requests.get());
+            f.handler = r -> isConfig(r) ? resp(200, CONFIG, ETAG) : resp(412, "{\"error\":\"precondition_failed\"}", NEXT);
+            assertTrue(c.explicitRetry());
+            CpaClient.Reply stale = c.replaceSetting(change, ETAG, null);
+            assertEquals(CpaClient.Reason.PRECONDITION_FAILED, stale.reason); assertEquals(NEXT, stale.etag);
+            assertFalse(stale.persisted); assertFalse(stale.ambiguous); assertEquals(1, f.puts.get());
+        }
+    }
 }

@@ -164,14 +164,21 @@ public final class CpaActivity extends Activity {
         column.addView(limits);
 
         LinearLayout providers = card("Providers");
-        providers.addView(text("Read-only configured group and key-entry counts. Opening this overview fetches nothing; only its explicit Load action reads the owned local core.", 14, Ui.DIM));
-        Button openProviders = button("Open provider overview", Ui.CHIP, Ui.FG);
+        providers.addView(text("Configured groups and keys per provider family. Tap a family to edit names, endpoints and API keys. Nothing is read until you tap Load; nothing is saved until you confirm.", 14, Ui.DIM));
+        Button openProviders = button("Open providers", Ui.CHIP, Ui.FG);
         openProviders.setOnClickListener(v -> CpaProvidersActivity.show(this, n, profileCreatedAt)); // Cached public identity only.
         providers.addView(openProviders, actionLayout());
         column.addView(providers);
 
+        LinearLayout settings = card("Core settings");
+        settings.addView(text("Retries, cooldown, logging, usage statistics and outbound proxy. Each change is confirmed and saved on its own.", 14, Ui.DIM));
+        Button openSettings = button("Open core settings", Ui.CHIP, Ui.FG);
+        openSettings.setOnClickListener(v -> CpaSettingsActivity.show(this, n, profileCreatedAt)); // Cached public identity only.
+        settings.addView(openSettings, actionLayout());
+        column.addView(settings);
+
         LinearLayout pending = card("Not available in this candidate");
-        pending.addView(text("Provider editing and discovery, new OAuth accounts, quota, routing, agent setup, usage, plugins and advanced configuration remain requested work. The read-only provider overview is not full provider management.", 14, Ui.DIM));
+        pending.addView(text("Model discovery, per-model and per-key rules, new OAuth accounts, quota, routing monitor, agent setup, usage, plugins and the full advanced configuration tree remain requested work.", 14, Ui.DIM));
         pending.addView(text("Management-key replacement and client-list editing are disabled while rotation and recovery safety remain gated. Existing Codex logins are never imported.", 14, Ui.DIM));
         column.addView(pending);
         scroll.addView(column);
