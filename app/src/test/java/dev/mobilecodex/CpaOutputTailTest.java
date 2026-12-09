@@ -104,7 +104,7 @@ public class CpaOutputTailTest {
         assertEquals(java.util.Collections.singletonList(CpaOutputTail.OVERLONG_LINE), tail.lines());
         assertEquals(CpaOutputTail.OVERLONG_LINE, tail.render());
     }
-    @Test public void configJsonDropsOnlyTheSlashEscapeTheCoreRejects() {
+    @Test public void configJsonDropsOnlyTheSlashEscapeTheCoreRejects() throws Exception {
         // Android's org.json writes "/" as "\\/"; the core's YAML parser: "found unknown escape character".
         String android = "{\"oauth\":{\"auth-dir\":\"\\/mobilecodex\\/state\\/oauth\"},\"k\":\"a\\\"b\\\\c\\u0001\\n\"}";
         String fixed = CpaRuntime.yamlSafeJson(android);
