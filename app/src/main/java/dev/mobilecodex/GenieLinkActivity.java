@@ -21,8 +21,9 @@ import android.widget.TextView;
  */
 public final class GenieLinkActivity extends Activity {
     private final Handler main = new Handler(Looper.getMainLooper());
-    private TextView state, pairing;
-    private Button startStop, share, forget;
+    private TextView state, pairing, batteryNote;
+    private Button startStop, share, forget, battery;
+    private static final String PREFS = "mobilecodex.genie.ui";
 
     static void show(Context c) { c.startActivity(new Intent(c, GenieLinkActivity.class)); }
 
@@ -72,6 +73,13 @@ public final class GenieLinkActivity extends Activity {
             main.postDelayed(this::render, 600);
         });
         column.addView(startStop, spaced());
+        // Tami's Galaxy cut the link's network ~2 min after screen-off (Doze), process alive. One calm, optional
+        // exemption, offered only while the link runs; never re-prompted after a decline (MIND 3e7243e7).
+        batteryNote = text("To stay reachable with the screen off, Android must let this app use the network in the background.", 13, Ui.DIM);
+        column.addView(batteryNote, spaced());
+        battery = button("Keep link on with screen off", Ui.CHIP, Ui.FG);
+        battery.setOnClickListener(v -> requestBatteryExemption());
+        column.addView(battery, spaced());
         forget = button("Forget my genie", Ui.CHIP, Ui.RED);
         forget.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Forget your genie?")
                 .setMessage("It will no longer be able to connect. A new pairing code is made.")
@@ -108,11 +116,32 @@ public final class GenieLinkActivity extends Activity {
         share.setAlpha(bound ? 0.5f : 1f);
         forget.setEnabled(bound);
         forget.setAlpha(bound ? 1f : 0.5f);
+        boolean showBattery = running && android.os.Build.VERSION.SDK_INT >= 23 && !ignoringBattery()
+                && !getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("battery_declined", false);
+        batteryNote.setVisibility(showBattery ? android.view.View.VISIBLE : android.view.View.GONE);
+        battery.setVisibility(showBattery ? android.view.View.VISIBLE : android.view.View.GONE);
         if (bound) pairing.setText("Paired. Forget to pair a different genie.");
         else {
             try { pairing.setText(GenieBinding.INSTANCE.pairingLine(this)); }
             catch (Throwable notReady) { pairing.setText("Preparing pairing code…"); }
         }
+    }
+    private boolean ignoringBattery() {
+        if (android.os.Build.VERSION.SDK_INT < 23) return true;
+        android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+        return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+    }
+    private void requestBatteryExemption() {
+        // Asked once: whatever the person answers in the system dialog, this button is not shown again.
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("battery_declined", true).apply();
+        try {
+            startActivity(new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    android.net.Uri.parse("package:" + getPackageName())));
+        } catch (Throwable unsupported) {
+            try { startActivity(new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)); }
+            catch (Throwable none) { /* settings screen unavailable */ }
+        }
+        main.postDelayed(this::render, 600);
     }
     private void sharePairing() {
         String line;
