@@ -273,19 +273,24 @@ final class CpaRuntime {
     }
     static Snapshot install(Context context, Profile p, Progress progress, CpaArchive.Cancellation external, String expectedGeneration) {
         requireWorker(); Context c = context.getApplicationContext(); int port = port(p);
+        CpaInstallLog.step(c, p.n, "install.begin", "abi=" + String.join(",", android.os.Build.SUPPORTED_ABIS) + " sdk=" + android.os.Build.VERSION.SDK_INT);
         Linux.chooseProot(c);
-        if (!Linux.enforcing()) return new Snapshot(State.FAILED, Reason.ISOLATION_REQUIRED, port);
-        if (deleting(p.n) || Profile.find(c, p.n) == null) return new Snapshot(State.CANCELLED, Reason.INVALID_PROFILE, port);
+        if (!Linux.enforcing()) { CpaInstallLog.step(c, p.n, "install.fail", "ISOLATION_REQUIRED (strict Linux-user isolation unavailable)"); return new Snapshot(State.FAILED, Reason.ISOLATION_REQUIRED, port); }
+        if (deleting(p.n) || Profile.find(c, p.n) == null) { CpaInstallLog.step(c, p.n, "install.fail", "INVALID_PROFILE"); return new Snapshot(State.CANCELLED, Reason.INVALID_PROFILE, port); }
         Slot slot = slots.computeIfAbsent(p.n, unused -> new Slot()); CpaInstall.Job job = new CpaInstall.Job();
         job.external = external;
-        long epoch = begin(slot, job, p.createdAt); if (epoch < 0) return new Snapshot(State.FAILED, Reason.BUSY, port);
+        long epoch = begin(slot, job, p.createdAt); if (epoch < 0) { CpaInstallLog.step(c, p.n, "install.fail", "BUSY (another install/start is running)"); return new Snapshot(State.FAILED, Reason.BUSY, port); }
         File fresh = null; boolean committed = false; CpaStore.Record capturedRecord = null;
         try {
             CpaStore.Record r = expectedGeneration == null ? CpaStore.provision(c, p) : CpaStore.peek(c, p);
-            if (r == null || (expectedGeneration != null && !expectedGeneration.equals(r.generation))) return new Snapshot(State.CANCELLED, Reason.PROFILE_CHANGED, port);
+            if (r == null || (expectedGeneration != null && !expectedGeneration.equals(r.generation))) {
+                CpaInstallLog.step(c, p.n, "install.fail", r == null ? "PROFILE_CHANGED (no private setup record)" : "PROFILE_CHANGED (setup generation changed)");
+                return new Snapshot(State.CANCELLED, Reason.PROFILE_CHANGED, port);
+            }
             capturedRecord = r; slot.generation = r.generation;
             check(c, p, r, slot, epoch, job);
             Receipt existing = receipt(c, p);
+            CpaInstallLog.step(c, p.n, "install.receipt", existing == null ? "none (fresh install)" : "present (integrity check only)");
             if (existing != null) {
                 if (!existing.generation.equals(r.generation) || !existing.serverId.equals(r.serverId)) throw new IOException("existing_state");
                 File root = generation(c, p, r.generation);
@@ -293,9 +298,11 @@ final class CpaRuntime {
                 return publishCurrent(c, p, capturedRecord, slot, State.INSTALLED, Reason.NONE, port);
             }
             publishCurrent(c, p, capturedRecord, slot, State.INSTALLING, Reason.NONE, port);
+            CpaInstallLog.step(c, p.n, "download.start", "pinned archive, sha256 verified after download");
             try (CpaInstall.Stage stage = CpaInstall.prepare(c, job, (bytes, expected) -> {
                 if (progress != null && current(c, p, r, slot, epoch, job)) progress.onProgress(bytes, expected);
             })) {
+                CpaInstallLog.step(c, p.n, "download.ok", "archive verified and binary extracted");
                 check(c, p, r, slot, epoch, job);
                 parent(c, p, true);
                 File candidate = generation(c, p, r.generation);
@@ -313,18 +320,24 @@ final class CpaRuntime {
                     out.write(config); out.getFD().sync();
                 } finally { Arrays.fill(config, (byte) 0); }
                 check(c, p, r, slot, epoch, job);
+                CpaInstallLog.step(c, p.n, "deploy.ok", "binary and private config placed");
                 String root = GUEST;
                 String setup = "set -eu; " + boundIdentity(fresh) + "D=" + Linux.quote(root) + "; chown 0:0 \"$D\" \"$D/code\" \"$D/code/cli-proxy-api\"; "
                         + "chmod 755 \"$D\"; chmod 555 \"$D/code\" \"$D/code/cli-proxy-api\"; "
                         + "chown -R " + p.uid() + ":" + p.uid() + " \"$D/state\"; "
                         + "find \"$D/state\" -type d -exec chmod 700 {} +; chmod 600 \"$D/state/config.json\"";
-                runSetup(c, p, fresh, setup, job);
+                CpaInstallLog.step(c, p.n, "setup.start", "proot ownership setup (uid " + p.uid() + ")");
+                runSetup(c, p, fresh, setup, job, r);
+                CpaInstallLog.step(c, p.n, "setup.ok", null);
                 check(c, p, r, slot, epoch, job);
                 // Generation check + nonsecret commit share the profile lifecycle lock.
                 synchronized (Profile.class) { check(c, p, r, slot, epoch, job); receipt(c, p, r, stage.binaryDigest); committed = true; }
+                CpaInstallLog.step(c, p.n, "install.ok", "receipt committed");
                 return publishCurrent(c, p, capturedRecord, slot, State.INSTALLED, Reason.NONE, port);
             }
         } catch (Exception failure) {
+            // Fixed internal code only (e.g. download_http, elf_*, ownership_setup), never a raw exception message with paths or data.
+            CpaInstallLog.step(c, p.n, "install.fail", failureCode(failure) + (job.timedOut ? " (timeout)" : job.cancelled() ? " (cancelled)" : ""));
             if (alive(job.process)) {
                 slot.process = job.process;
                 return publishCurrent(c, p, capturedRecord, slot, State.RECOVERY_REQUIRED, Reason.STOP_FAILED, port);
@@ -333,6 +346,13 @@ final class CpaRuntime {
             return publishCurrent(c, p, capturedRecord, slot, job.cancelled() ? State.CANCELLED : State.RECOVERY_REQUIRED,
                     job.timedOut ? Reason.TIMEOUT : job.cancelled() ? Reason.CANCELLED : safeReason(failure), port);
         } finally { finish(slot, job); }
+    }
+    /** A fixed lowercase code from our own IOException("code") throws; anything else is reduced to its class name. */
+    static String failureCode(Exception failure) {
+        String message = failure.getMessage();
+        if (message != null && message.matches("[a-z0-9_]{1,40}")) return message;
+        if (message != null && message.matches("CPA_[A-Z0-9_]{1,40}")) return message;
+        return failure.getClass().getSimpleName();
     }
     private static Reason safeReason(Exception failure) {
         String reason = failure.getMessage();
@@ -677,15 +697,25 @@ final class CpaRuntime {
         if (setupOnly) args.add(shell, "CODEX_HOME=" + GUEST + "/state/codex-home");
         args.add(env, "-b"); args.add(env + 1, canonicalSource + ":" + GUEST);
     }
-    private static void runSetup(Context c, Profile p, File root, String script, CpaInstall.Job job) throws Exception {
+    private static void runSetup(Context c, Profile p, File root, String script, CpaInstall.Job job, CpaStore.Record r) throws Exception {
         Process process = bound(c, p, root, script, true).start(); job.process = process;
-        process.getOutputStream().close(); Thread drain = discard(process);
+        process.getOutputStream().close();
+        // Capture (redacted, bounded) instead of discarding: a failed proot setup must say why (Tami AC71B1BA).
+        CpaOutputTail tail = new CpaOutputTail(new String[]{r.managementKey, r.clientKey}, c.getApplicationInfo().dataDir);
+        Thread drain = tail.capture(process.getInputStream(), "cpa-setup-tail");
+        boolean ok = false;
         try {
-            if (!waitExact(process, 8000) || process.exitValue() != 0) throw new IOException("ownership_setup");
+            boolean finished = waitExact(process, 8000);
+            if (!finished) { CpaInstallLog.step(c, p.n, "setup.fail", "did not finish within 8 s"); throw new IOException("ownership_setup"); }
+            int code = process.exitValue();
+            if (code != 0) { CpaInstallLog.step(c, p.n, "setup.fail", "exit code " + code); throw new IOException("ownership_setup"); }
             CpaArchive.check(job);
+            ok = true;
         } finally {
-            if (!stopExact(process)) throw new IOException("setup_stop_failed");
+            boolean stopped = stopExact(process);
             drain.join(500); job.process = null;
+            if (!ok) CpaInstallLog.tail(c, p.n, "setup.out", tail.render());
+            if (!stopped) throw new IOException("setup_stop_failed");
         }
     }
     private static void detachAndErase(File root) throws IOException {

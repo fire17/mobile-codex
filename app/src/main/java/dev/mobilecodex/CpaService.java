@@ -103,7 +103,7 @@ public final class CpaService extends Service {
         final long created = intent.getLongExtra("created", -1);
         final String generation = intent.getStringExtra("generation"), action = intent.getAction(), key;
         try { key = identityKey(n, created, generation); }
-        catch (IllegalArgumentException stale) { finishIfIdle(); return START_NOT_STICKY; }
+        catch (IllegalArgumentException stale) { CpaInstallLog.step(this, n, "service.skip", "invalid request identity"); finishIfIdle(); return START_NOT_STICKY; }
         // Before ANY stop side-effect, require the SAME cached/pending identity, not merely n.
         if (STOP.equals(action)) {
             Owner owner = owners.get(n);
@@ -112,15 +112,22 @@ public final class CpaService extends Service {
                 CpaRuntime.cancel(this, owner.profile, generation);
             } else if (pending.contains(key)) stopRequested.add(key);
         }
-        if (!pending.add(key)) return START_NOT_STICKY;
+        if (!pending.add(key)) { CpaInstallLog.step(this, n, "service.skip", "same request already pending"); return START_NOT_STICKY; }
         try {
             worker.execute(() -> {
                 Owner owner = null;
                 try {
                     Profile profile = Profile.find(this, n);
-                    if (profile == null || profile.createdAt != created || destroyed) return;
+                    if (profile == null || profile.createdAt != created || destroyed) {
+                        CpaInstallLog.step(this, n, "service.skip", action.substring(action.lastIndexOf('.') + 1) + ": account changed or service stopping");
+                        return;
+                    }
                     owner = new Owner(profile, generation);
-                    if (!valid(owner, STOP.equals(action))) return;
+                    if (!valid(owner, STOP.equals(action))) {
+                        CpaInstallLog.step(this, n, "service.skip", action.substring(action.lastIndexOf('.') + 1) + ": setup record missing, unreadable or a different generation");
+                        return;
+                    }
+                    CpaInstallLog.step(this, n, "service.run", action.substring(action.lastIndexOf('.') + 1));
                     owners.put(n, owner);
                     if (wake != null) wake.acquire(INSTALL.equals(action) ? 150000 : 25000);
                     CpaRuntime.Snapshot state;
@@ -129,10 +136,13 @@ public final class CpaService extends Service {
                             () -> stopRequested.contains(key) || destroyed, generation);
                     else state = CpaRuntime.start(this, profile, () -> stopRequested.contains(key) || destroyed, generation);
                     if (stopRequested.remove(key)) state = CpaRuntime.stop(this, profile, generation);
+                    CpaInstallLog.step(this, n, "service.result", state.state.name() + " · " + state.reason);
                     synchronized (Profile.class) {
                         if (valid(owner, STOP.equals(action))) CpaRuntime.recordServiceResult(profile, generation, state);
+                        else CpaInstallLog.step(this, n, "service.result", "not recorded: setup changed during the operation");
                     }
                 } catch (RuntimeException failure) {
+                    CpaInstallLog.step(this, n, "service.fail", CpaRuntime.failureCode(failure));
                     synchronized (Profile.class) {
                         if (owner != null && valid(owner, STOP.equals(action))) CpaRuntime.recordServiceResult(owner.profile, generation,
                                 new CpaRuntime.Snapshot(CpaRuntime.State.FAILED, CpaRuntime.Reason.SERVICE_DENIED, 18317 + n));
@@ -144,6 +154,7 @@ public final class CpaService extends Service {
                 }
             });
         } catch (RejectedExecutionException full) {
+            CpaInstallLog.step(this, n, "service.skip", "request queue full");
             pending.remove(key); stopRequested.remove(key); finishIfIdle();
         }
         return START_NOT_STICKY;

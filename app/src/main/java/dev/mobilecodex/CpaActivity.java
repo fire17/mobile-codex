@@ -50,7 +50,7 @@ public final class CpaActivity extends Activity {
     private int localPort;
     private ScrollView scroll;
     private int restoreScroll;
-    private TextView status, detail, address, keyState, notice, version;
+    private TextView status, detail, address, keyState, notice, version, installLog;
     private Button refresh, primary, stop, verify, retry, copyAddress, copyKey, cancel;
     private ProgressBar progress;
 
@@ -126,6 +126,28 @@ public final class CpaActivity extends Activity {
         cancel.setOnClickListener(v -> cancelOperation());
         runtime.addView(cancel, actionLayout());
         column.addView(runtime);
+
+        // Tami AC71B1BA: the failed install showed no reason. Persistent step log, readable and copyable.
+        LinearLayout logCard = card("Install log");
+        logCard.addView(text("Each install and start step with its exact result. Keys and configuration are never written here.", 14, Ui.DIM));
+        installLog = text("No steps recorded yet.", 13, Ui.FG);
+        installLog.setTypeface(Typeface.MONOSPACE);
+        installLog.setTextIsSelectable(true);
+        logCard.addView(installLog);
+        Button refreshLog = button("Refresh log", Ui.CHIP, Ui.FG);
+        refreshLog.setOnClickListener(v -> showInstallLog());
+        logCard.addView(refreshLog, actionLayout());
+        Button copyLog = button("Copy log", Ui.CHIP, Ui.FG);
+        copyLog.setOnClickListener(v -> {
+            String text = CpaInstallLog.render(getApplicationContext(), n, CpaInstallLog.MAX_LINES);
+            if (text.isEmpty()) { notice.setText("The install log is empty."); return; }
+            String version = "unknown";
+            try { version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Exception ignored) { /* label only */ }
+            copy("Mobile Codex install log · account " + n, "Mobile Codex " + version + " · account " + n + "\n" + text, false);
+            notice.setText("Install log copied. Paste it to your agent.");
+        });
+        logCard.addView(copyLog, actionLayout());
+        column.addView(logCard);
 
         LinearLayout connection = card("Connection");
         address = text("Local address available after account checks", 14, Ui.FG);
@@ -309,7 +331,13 @@ public final class CpaActivity extends Activity {
             });
         });
     }
+    private void showInstallLog() {
+        if (installLog == null) return;
+        String text = CpaInstallLog.render(getApplicationContext(), n, 25);
+        installLog.setText(text.isEmpty() ? "No steps recorded yet." : text);
+    }
     private void render(CpaRuntime.Snapshot snapshot) {
+        showInstallLog();
         runtimeState = snapshot.state.name(); localPort = snapshot.port;
         runtimeReasonCode = snapshot.reason;
         ownedRunning = "RUNNING".equals(runtimeState);
