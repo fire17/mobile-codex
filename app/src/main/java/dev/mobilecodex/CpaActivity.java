@@ -149,6 +149,14 @@ public final class CpaActivity extends Activity {
         logCard.addView(copyLog, actionLayout());
         column.addView(logCard);
 
+        // Tami AC29D6A8: let the genie see logs and errors live to fix failures on the spot.
+        LinearLayout genieCard = card("Genie link");
+        genieCard.addView(text("Let your genie read core status, the install log and this app's log. Read-only: it cannot start, stop, install or see keys.", 14, Ui.DIM));
+        Button openGenie = button("Open genie link", Ui.CHIP, Ui.FG);
+        openGenie.setOnClickListener(v -> GenieLinkActivity.show(this));
+        genieCard.addView(openGenie, actionLayout());
+        column.addView(genieCard);
+
         LinearLayout connection = card("Connection");
         address = text("Local address available after account checks", 14, Ui.FG);
         address.setTextIsSelectable(true);

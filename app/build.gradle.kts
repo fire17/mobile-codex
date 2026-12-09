@@ -1,4 +1,11 @@
-plugins { id("com.android.application") }
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+kotlin {
+    compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }
+}
 
 android {
     namespace = "dev.mobilecodex"
@@ -48,6 +55,15 @@ android {
     }
 
     packaging {
+        resources {
+            excludes += setOf("/META-INF/{AL2.0,LGPL2.1}")
+            // iroh-ffi ships JNA desktop binaries inside the AAR that Android never loads.
+            excludes += setOf(
+                "/win32-x86-64/**", "/win32-x86/**",
+                "/darwin-aarch64/**", "/darwin-x86-64/**", "/darwin/**",
+                "/linux-x86-64/**", "/linux-aarch64/**", "/linux-arm/**",
+            )
+        }
         jniLibs {
             useLegacyPackaging = true
             keepDebugSymbols += "**/*.so"
@@ -63,6 +79,9 @@ android {
 dependencies {
     implementation("com.github.termux.termux-app:terminal-view:v0.118.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Genie Link: iroh node on its own ALPN (mobilecodex/1). AAR minSdk 24 = ours.
+    implementation("computer.iroh:iroh-android:1.1.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     // JVM unit tests (RolloutParserTest): the real org.json, since android.jar only ships stubs
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
