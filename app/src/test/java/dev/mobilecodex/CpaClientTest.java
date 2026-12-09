@@ -872,11 +872,11 @@ public class CpaClientTest {
         try (Fixture f = new Fixture()) {
             String config = new org.json.JSONObject(CONFIG).put("routing", new org.json.JSONObject()
                     .put("retry", new org.json.JSONObject().put("request-retry", 2))).toString();
-            AtomicReference<String> path = new AtomicReference<>(), sent = new AtomicReference<>();
+            AtomicReference<String> path = new AtomicReference<>(), sent = new AtomicReference<>(), ifMatch = new AtomicReference<>();
             f.handler = r -> {
                 if (isConfig(r)) return resp(200, config, ETAG);
-                assertEquals("PUT", r.getMethod()); assertEquals(ETAG, r.getHeader("If-Match"));
-                path.set(r.getPath()); sent.set(body(r)); return resp(200, ACK, NEXT);
+                assertEquals("PUT", r.getMethod());
+                ifMatch.set(r.getHeader("If-Match")); path.set(r.getPath()); sent.set(body(r)); return resp(200, ACK, NEXT);
             };
             CpaClient c = f.client(new Gate()); assertTrue(c.explicitRetry());
             CpaClient.Reply read = c.readSettings(null);
@@ -886,9 +886,11 @@ public class CpaClientTest {
             CpaClient.Reply write = c.replaceSetting(CpaSettings.integer(CpaSettings.Setting.REQUEST_RETRY, "5"), read.etag, null);
             assertEquals(CpaClient.Reason.PERSISTED_RUNTIME_UNVERIFIED, write.reason); assertEquals(NEXT, write.etag);
             assertEquals("/v8/management/config/routing/retry/request-retry", path.get()); assertEquals("5", sent.get());
+            assertEquals(ETAG, ifMatch.get()); // exactly the read's ETag
             CpaClient.Reply second = c.replaceSetting(CpaSettings.bool(CpaSettings.Setting.DEBUG, true), NEXT, null);
             assertEquals("second write reason=" + second.reason + " status=" + second.status, CpaClient.Reason.PERSISTED_RUNTIME_UNVERIFIED, second.reason);
             assertEquals("/v8/management/config/observability/logs/debug", path.get()); assertEquals("true", sent.get());
+            assertEquals(NEXT, ifMatch.get()); // exactly the caller-supplied newer ETag, never the stale one
             assertEquals(2, f.puts.get());
             assertFalse((read + " " + read.settings + " " + write).contains("CPA_SYNTHETIC"));
         }
