@@ -26,6 +26,17 @@ final class CpaInstallLog {
     static File file(Context c, int n) { return new File(new File(c.getNoBackupFilesDir(), "cpa-logs"), "account-" + n + ".log"); }
 
     /** step = fixed identifier, detail = fixed code or redacted text. Never throws: logging must not break install. */
+    /** Already-redacted, bounded start diagnostic, one "core.out" line per line (max 30). */
+    static void diagnostic(Context c, int n, String text) {
+        if (text == null || text.isEmpty()) return;
+        String[] lines = text.split("\n");
+        int kept = 0;
+        for (String line : lines) {
+            if (line.trim().isEmpty()) continue;
+            if (++kept > 30) { step(c, n, "core.out", "(truncated)"); return; }
+            step(c, n, "core.out", line);
+        }
+    }
     static void step(Context c, int n, String step, String detail) {
         if (c == null || n < 1) return;
         try {

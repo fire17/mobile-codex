@@ -558,8 +558,15 @@ final class CpaRuntime {
                 return new Snapshot(State.CANCELLED, Reason.PROFILE_CHANGED, port);
             if (slot.process == owned) slot.process = null;
             if (!available(port)) return publish(p.n, slot, State.FOREIGN_LISTENER, Reason.FOREIGN_LISTENER, port);
+            // Tami AC74987F: a stop with nothing to stop (e.g. service teardown right after a failed
+            // start) must not overwrite the failure and its diagnostic with a blank STOPPED.
+            if (owned == null && job == null && keepsFailure(slot.snapshot)) return slot.snapshot;
             return publish(p.n, slot, State.STOPPED, Reason.NONE, port);
         }
+    }
+    /** A failed start's result (with its diagnostic) survives a no-op stop. */
+    static boolean keepsFailure(Snapshot s) {
+        return s != null && !s.diagnostic.isEmpty() && (s.state == State.FAILED || s.state == State.STOPPED);
     }
     static void cancel(Context c, Profile p) { cancel(c, p, null); }
     static void cancel(Context c, Profile p, String expectedGeneration) {

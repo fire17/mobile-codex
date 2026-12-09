@@ -137,6 +137,9 @@ public final class CpaService extends Service {
                     else state = CpaRuntime.start(this, profile, () -> stopRequested.contains(key) || destroyed, generation);
                     if (stopRequested.remove(key)) state = CpaRuntime.stop(this, profile, generation);
                     CpaInstallLog.step(this, n, "service.result", state.state.name() + " · " + state.reason);
+                    // Tami AC53104B: the start diagnostic (exit code + redacted core tail) must reach the
+                    // Genie install log too; the on-screen copy alone is invisible to the agent.
+                    CpaInstallLog.diagnostic(this, n, state.diagnostic);
                     synchronized (Profile.class) {
                         if (valid(owner, STOP.equals(action))) CpaRuntime.recordServiceResult(profile, generation, state);
                         else CpaInstallLog.step(this, n, "service.result", "not recorded: setup changed during the operation");

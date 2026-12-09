@@ -70,7 +70,7 @@ final class CpaArchive {
                 if (!zero(header, 345, 155) || !zero(header, 500, 12)) throw new IOException("tar_prefix");
                 if (!(header[156] == 0 || header[156] == '0')) throw new IOException("tar_type");
                 if (!zero(header, 157, 100)) throw new IOException("tar_link_name");
-                // Exactly two magic/version forms (bytes 257..264), nothing looser:
+                // Exactly two tar signature/version forms (bytes 257..264), nothing looser:
                 // POSIX ustar = "ustar\0" + "00";  GNU tar = "ustar " + " \0".
                 // The pinned upstream v8.1.18 archive is GNU-format (found live on the owner's phone, 2026-12-09).
                 if (!tarMagic(header)) throw new IOException("tar_signature");

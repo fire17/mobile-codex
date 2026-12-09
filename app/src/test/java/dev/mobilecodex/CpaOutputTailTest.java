@@ -104,6 +104,15 @@ public class CpaOutputTailTest {
         assertEquals(java.util.Collections.singletonList(CpaOutputTail.OVERLONG_LINE), tail.lines());
         assertEquals(CpaOutputTail.OVERLONG_LINE, tail.render());
     }
+    @Test public void failedStartDiagnosticSurvivesNoOpStop() {
+        CpaRuntime.Snapshot failed = new CpaRuntime.Snapshot(CpaRuntime.State.FAILED, CpaRuntime.Reason.PROCESS_EXITED, 18318,
+                "The core exited during startup (exit code 1).");
+        assertTrue(CpaRuntime.keepsFailure(failed));
+        assertTrue(CpaRuntime.keepsFailure(new CpaRuntime.Snapshot(CpaRuntime.State.STOPPED, CpaRuntime.Reason.PROCESS_EXITED, 18318, "The core exited (exit code 2).")));
+        assertFalse(CpaRuntime.keepsFailure(new CpaRuntime.Snapshot(CpaRuntime.State.FAILED, CpaRuntime.Reason.PROCESS_EXITED, 18318)));
+        assertFalse(CpaRuntime.keepsFailure(new CpaRuntime.Snapshot(CpaRuntime.State.RUNNING, CpaRuntime.Reason.NONE, 18318, "x")));
+        assertFalse(CpaRuntime.keepsFailure(null));
+    }
     @Test public void startDiagnosticNamesExitCodeOrHealthTimeout() {
         String exited = CpaRuntime.startDiagnostic(true, 1, "failed to load config: x");
         assertTrue(exited.contains("exit code 1")); assertTrue(exited.contains("Last core output:\nfailed to load config: x"));
