@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Genie Link: one optional, owner-tapped exemption so the link survives screen-off (Doze). -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- Genie Link: a paired link the owner left on comes back after reboot/update (Tami AC192E9B). -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application
         android:label="Mobile Codex"
@@ -118,6 +120,15 @@
             android:name=".GenieLinkService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <!-- Exported only so the system's protected boot/update broadcasts reach it; acts on those two only. -->
+        <receiver
+            android:name=".GenieLinkBoot"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <provider
             android:name=".OpenProvider"

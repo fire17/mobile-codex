@@ -765,6 +765,7 @@ public class MainActivity extends Activity implements CodexService.Listener, Sta
     @Override
     protected void onResume() {
         super.onResume();
+        GenieLinkService.Companion.autoStart(this); // Tami AC192E9B: a paired link is a standing connection
         if (LoginService.isRunning()) { LoginService.listener = loginListener; loginStarted = true; }
         if (loginStarted && status != null) checkSignedIn(); // back from the browser
         ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).cancel(2);

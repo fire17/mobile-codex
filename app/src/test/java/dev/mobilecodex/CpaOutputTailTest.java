@@ -104,6 +104,18 @@ public class CpaOutputTailTest {
         assertEquals(java.util.Collections.singletonList(CpaOutputTail.OVERLONG_LINE), tail.lines());
         assertEquals(CpaOutputTail.OVERLONG_LINE, tail.render());
     }
+    @Test public void configJsonDropsOnlyTheSlashEscapeTheCoreRejects() {
+        // Android's org.json writes "/" as "\\/"; the core's YAML parser: "found unknown escape character".
+        String android = "{\"oauth\":{\"auth-dir\":\"\\/mobilecodex\\/state\\/oauth\"},\"k\":\"a\\\"b\\\\c\\u0001\\n\"}";
+        String fixed = CpaRuntime.yamlSafeJson(android);
+        assertEquals("{\"oauth\":{\"auth-dir\":\"/mobilecodex/state/oauth\"},\"k\":\"a\\\"b\\\\c\\u0001\\n\"}", fixed);
+        assertFalse(fixed.contains("\\/"));
+        assertEquals(new org.json.JSONObject(android).toString(), new org.json.JSONObject(fixed).toString()); // same value
+        assertEquals("\\\\/x", CpaRuntime.yamlSafeJson("\\\\/x")); // escaped backslash then a plain slash: unchanged
+        assertTrue(CpaRuntime.needsConfigRepair(android));
+        assertFalse(CpaRuntime.needsConfigRepair(fixed));
+        assertFalse(CpaRuntime.needsConfigRepair("server:\n  host: \"a\\/b\"\n")); // YAML the core wrote: never touched
+    }
     @Test public void failedStartDiagnosticSurvivesNoOpStop() {
         CpaRuntime.Snapshot failed = new CpaRuntime.Snapshot(CpaRuntime.State.FAILED, CpaRuntime.Reason.PROCESS_EXITED, 18318,
                 "The core exited during startup (exit code 1).");

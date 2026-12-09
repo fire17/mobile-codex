@@ -399,6 +399,13 @@ final class CpaRuntime {
             if (!receipt.generation.equals(r.generation) || !receipt.serverId.equals(r.serverId)) throw new IOException("existing_state");
             File root = directory(generation(c, p, r.generation));
             if (!CpaInstall.binaryDigest(new File(root, "code/cli-proxy-api"), job).equals(receipt.digest)) throw new IOException("integrity");
+            try {
+                if (repairConfig(new File(root, "state/config.json")))
+                    CpaInstallLog.step(c, p.n, "config.repair", "rewrote escaped slashes the core's YAML parser rejects");
+            } catch (IOException failure) {
+                // Never blocks the start: the core's own output (core.out) then names what it rejects.
+                CpaInstallLog.step(c, p.n, "config.repair_fail", safeStep(failure));
+            }
             if (CpaStore.rejected(c, r)) return publishCurrent(c, p, capturedRecord, slot, State.RECOVERY_REQUIRED, Reason.AUTH_REJECTED, port);
             publishCurrent(c, p, capturedRecord, slot, State.STARTING, Reason.NONE, port);
             String script = "set -eu; " + boundIdentity(root) + "cd " + Linux.quote(GUEST + "/state/work") + "; exec "
@@ -775,6 +782,47 @@ final class CpaRuntime {
     static void requireWorker() {
         if (Looper.getMainLooper() != null && Looper.myLooper() == Looper.getMainLooper()) throw new IllegalStateException("CPA_BACKGROUND_REQUIRED");
     }
+    /**
+     * Tami AC561805 (core.out over the Genie Link): Android's org.json writes "/" as "\\/", which the
+     * core's YAML parser rejects ("yaml: found unknown escape character"). Same JSON value, minus
+     * that one escape; every other escape is kept exactly.
+     */
+    static String yamlSafeJson(String json) {
+        StringBuilder out = new StringBuilder(json.length());
+        for (int i = 0; i < json.length(); i++) {
+            char ch = json.charAt(i);
+            if (ch == '\\' && i + 1 < json.length()) {
+                char next = json.charAt(++i);
+                if (next == '/') out.append('/'); else out.append(ch).append(next);
+            } else out.append(ch);
+        }
+        return out.toString();
+    }
+    /** Only our own JSON-form config is repaired; a YAML file the core rewrote is never touched. */
+    static boolean needsConfigRepair(String text) {
+        String t = text.trim();
+        return t.startsWith("{") && !yamlSafeJson(t).equals(t);
+    }
+    /** Rewrites an installed config that still carries the rejected escape (installs before this fix). */
+    static boolean repairConfig(File config) throws IOException {
+        byte[] raw = new byte[(int) Math.min(config.length(), 1 << 20)];
+        try (FileInputStream in = new FileInputStream(config)) {
+            int at = 0, n;
+            while (at < raw.length && (n = in.read(raw, at, raw.length - at)) > 0) at += n;
+            if (at != raw.length || in.read() != -1) throw new IOException("config_repair");
+        }
+        String text = new String(raw, StandardCharsets.UTF_8);
+        Arrays.fill(raw, (byte) 0);
+        if (!needsConfigRepair(text)) return false;
+        byte[] fixed = yamlSafeJson(text).getBytes(StandardCharsets.UTF_8);
+        File tmp = new File(config.getParentFile(), "config.json.repair");
+        if (tmp.exists() && !tmp.delete()) throw new IOException("config_repair");
+        try (FileOutputStream out = CpaInstall.exclusive(tmp, 0600)) { out.write(fixed); out.getFD().sync(); }
+        finally { Arrays.fill(fixed, (byte) 0); }
+        try { Os.rename(tmp.getPath(), config.getPath()); }
+        catch (Exception failure) { tmp.delete(); throw new IOException("config_repair"); }
+        return true;
+    }
     static byte[] initialConfig(Profile p, CpaStore.Record r) throws Exception {
         if (p.n != r.n) throw new IllegalArgumentException("CPA_INVALID_PROFILE");
         JSONObject config = new JSONObject().put("config-version", 8)
@@ -790,7 +838,7 @@ final class CpaRuntime {
                         .put("logging-to-file", false).put("request-log", false))
                         .put("usage", new JSONObject().put("usage-statistics-enabled", false))
                         .put("pprof", new JSONObject().put("enable", false)));
-        return config.toString().getBytes(StandardCharsets.UTF_8);
+        return yamlSafeJson(config.toString()).getBytes(StandardCharsets.UTF_8);
     }
     static Thread discard(Process process) {
         Thread thread = new Thread(() -> {
