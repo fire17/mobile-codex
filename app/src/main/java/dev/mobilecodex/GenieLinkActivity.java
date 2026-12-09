@@ -85,7 +85,8 @@ public final class GenieLinkActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        GenieLink.INSTANCE.setOnChange(() -> main.post(this::render));
+        // Kotlin () -> Unit from Java must return kotlin.Unit explicitly.
+        GenieLink.INSTANCE.setOnChange(() -> { main.post(this::render); return kotlin.Unit.INSTANCE; });
         new Thread(() -> {
             GenieBinding.INSTANCE.freshCodeIfStale(getApplicationContext());
             GenieBinding.INSTANCE.nodeId(getApplicationContext()); // creates the identity off the UI thread
