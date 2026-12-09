@@ -70,9 +70,10 @@ final class CpaArchive {
                 if (!zero(header, 345, 155) || !zero(header, 500, 12)) throw new IOException("tar_prefix");
                 if (!(header[156] == 0 || header[156] == '0')) throw new IOException("tar_type");
                 if (!zero(header, 157, 100)) throw new IOException("tar_link_name");
-                String signature = text(header, 257, 6);
-                if (!signature.equals("ustar")) throw new IOException("tar_signature");
-                if (header[263] != '0' || header[264] != '0') throw new IOException("tar_version");
+                // Exactly two magic/version forms (bytes 257..264), nothing looser:
+                // POSIX ustar = "ustar\0" + "00";  GNU tar = "ustar " + " \0".
+                // The pinned upstream v8.1.18 archive is GNU-format (found live on the owner's phone, 2026-12-09).
+                if (!tarMagic(header)) throw new IOException("tar_signature");
                 // Every numeric field is parsed, including fields we never act upon.
                 octal(header, 100, 8); octal(header, 108, 8); octal(header, 116, 8);
                 octal(header, 136, 12); octal(header, 329, 8); octal(header, 337, 8);
@@ -147,6 +148,13 @@ final class CpaArchive {
         return new String(b, at, end - at, StandardCharsets.US_ASCII);
     }
 
+    static boolean tarMagic(byte[] h) {
+        boolean ustar = h[257] == 'u' && h[258] == 's' && h[259] == 't' && h[260] == 'a' && h[261] == 'r';
+        if (!ustar) return false;
+        boolean posix = h[262] == 0 && h[263] == '0' && h[264] == '0';
+        boolean gnu = h[262] == ' ' && h[263] == ' ' && h[264] == 0;
+        return posix || gnu;
+    }
     private static long octal(byte[] b, int at, int width) throws IOException {
         long result = 0;
         boolean ended = false, digit = false;

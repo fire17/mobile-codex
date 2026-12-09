@@ -160,4 +160,18 @@ public class CpaArchiveTest {
         try { CpaArchive.parse(new ByteArrayInputStream(b), new ByteArrayOutputStream(), () -> true, digest(b)); fail(); }
         catch (IOException expected) { assertEquals("cancelled", expected.getMessage()); }
     }
+    @Test public void tarMagicAcceptsExactlyPosixAndGnuForms() {
+        byte[] h = new byte[512];
+        byte[] posix = {'u','s','t','a','r',0,'0','0'};
+        byte[] gnu = {'u','s','t','a','r',' ',' ',0};
+        System.arraycopy(posix, 0, h, 257, 8); assertTrue(CpaArchive.tarMagic(h));
+        System.arraycopy(gnu, 0, h, 257, 8); assertTrue(CpaArchive.tarMagic(h)); // real upstream v8.1.18 archive
+        byte[][] bad = {
+            {'u','s','t','a','r',0,' ',0},   // mixed
+            {'u','s','t','a','r',' ','0','0'},
+            {'u','s','t','a','r',0,'0','1'},
+            {'u','s','t','a','x',' ',' ',0},
+            {0,0,0,0,0,0,0,0}};
+        for (byte[] b : bad) { System.arraycopy(b, 0, h, 257, 8); assertFalse(CpaArchive.tarMagic(h)); }
+    }
 }
