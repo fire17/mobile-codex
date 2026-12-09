@@ -814,6 +814,13 @@ final class CpaRuntime {
         String text = new String(raw, StandardCharsets.UTF_8);
         Arrays.fill(raw, (byte) 0);
         if (!needsConfigRepair(text)) return false;
+        // MIND b3d7b322: back the original up first (same private dir, 0600, never overwritten).
+        File backup = new File(config.getParentFile(), "config.json.before-repair");
+        if (!backup.exists()) {
+            byte[] original = text.getBytes(StandardCharsets.UTF_8);
+            try (FileOutputStream out = CpaInstall.exclusive(backup, 0600)) { out.write(original); out.getFD().sync(); }
+            finally { Arrays.fill(original, (byte) 0); }
+        }
         byte[] fixed = yamlSafeJson(text).getBytes(StandardCharsets.UTF_8);
         File tmp = new File(config.getParentFile(), "config.json.repair");
         if (tmp.exists() && !tmp.delete()) throw new IOException("config_repair");

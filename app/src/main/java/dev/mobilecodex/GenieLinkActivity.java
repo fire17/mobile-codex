@@ -83,7 +83,10 @@ public final class GenieLinkActivity extends Activity {
         forget = button("Forget my genie", Ui.CHIP, Ui.RED);
         forget.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Forget your genie?")
                 .setMessage("It will no longer be able to connect. A new pairing code is made.")
-                .setPositiveButton("Forget", (d, w) -> { GenieBinding.INSTANCE.forget(this); render(); })
+                .setPositiveButton("Forget", (d, w) -> {
+                    // MIND b3d7b322: Forget also turns the standing link off; it stays off until a new Start tap.
+                    GenieLinkService.Companion.stop(this);
+                    GenieBinding.INSTANCE.forget(this); render(); })
                 .setNegativeButton("Cancel", null).show());
         column.addView(forget, spaced());
         scroll.addView(column);
