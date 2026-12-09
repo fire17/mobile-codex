@@ -99,7 +99,8 @@ final class CpaSettings {
         if (setting == null || setting.kind != Kind.INTEGER) throw new Failure(Code.WRONG_KIND);
         String text = raw == null ? "" : raw.trim();
         if (text.startsWith("-")) throw new Failure(Code.NEGATIVE_INTEGER);
-        if (text.isEmpty() || text.length() > 7 || !text.matches("[0-9]+")) throw new Failure(text.length() > 7 ? Code.TOO_LARGE : Code.INVALID_INTEGER);
+        if (text.isEmpty() || !text.matches("[0-9]+")) throw new Failure(Code.INVALID_INTEGER); // non-digits first, whatever the length
+        if (text.length() > 7) throw new Failure(Code.TOO_LARGE);
         long value = Long.parseLong(text);
         if (value > MAX_INTEGER) throw new Failure(Code.TOO_LARGE);
         return new Change(setting, Long.toString(value));

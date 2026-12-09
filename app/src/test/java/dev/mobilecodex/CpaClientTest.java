@@ -886,7 +886,8 @@ public class CpaClientTest {
             CpaClient.Reply write = c.replaceSetting(CpaSettings.integer(CpaSettings.Setting.REQUEST_RETRY, "5"), read.etag, null);
             assertEquals(CpaClient.Reason.PERSISTED_RUNTIME_UNVERIFIED, write.reason); assertEquals(NEXT, write.etag);
             assertEquals("/v8/management/config/routing/retry/request-retry", path.get()); assertEquals("5", sent.get());
-            c.replaceSetting(CpaSettings.bool(CpaSettings.Setting.DEBUG, true), NEXT, null);
+            CpaClient.Reply second = c.replaceSetting(CpaSettings.bool(CpaSettings.Setting.DEBUG, true), NEXT, null);
+            assertEquals("second write reason=" + second.reason + " status=" + second.status, CpaClient.Reason.PERSISTED_RUNTIME_UNVERIFIED, second.reason);
             assertEquals("/v8/management/config/observability/logs/debug", path.get()); assertEquals("true", sent.get());
             assertEquals(2, f.puts.get());
             assertFalse((read + " " + read.settings + " " + write).contains("CPA_SYNTHETIC"));
