@@ -96,7 +96,7 @@ public final class CpaProvidersActivity extends Activity {
         TextView heading = text("Configured provider overview", 22, Ui.FG);
         heading.setTypeface(Typeface.DEFAULT_BOLD);
         column.addView(heading);
-        column.addView(text("Read-only test build. Counts include disabled configured entries; they do not show healthy accounts, usable keys or available models.", 14, Ui.DIM));
+        column.addView(text("Test build. Counts include disabled configured entries; they do not show healthy accounts, usable keys or available models.", 14, Ui.DIM));
         column.addView(text("Nothing is fetched until you tap Load. No provider connection, quota, sign-in or inference request is made by this overview.", 14, Ui.DIM));
         load = button("Load configured providers", Ui.FG, Ui.BG);
         load.setOnClickListener(v -> loadExplicitly());
@@ -142,7 +142,12 @@ public final class CpaProvidersActivity extends Activity {
             row.addView(name);
             TextView count = text("Not loaded", 14, Ui.DIM);
             row.addView(count);
-            row.setContentDescription(label(family) + ". Not loaded.");
+            row.setContentDescription(label(family) + ". Not loaded. Double tap to edit.");
+            TextView edit = text("Tap to view and edit groups", 13, Ui.DIM);
+            row.addView(edit);
+            row.setClickable(true);
+            row.setFocusable(true);
+            row.setOnClickListener(v -> CpaProviderEditorActivity.show(this, n, createdAt, family));
             rows.put(family, row);
             counts.put(family, count);
             list.addView(row);
@@ -151,7 +156,7 @@ public final class CpaProvidersActivity extends Activity {
         noMatches = text("No matching provider families. Change the local search; nothing will be fetched.", 14, Ui.DIM);
         noMatches.setVisibility(View.GONE);
         column.addView(noMatches);
-        column.addView(text("DeepSeek and z.ai configurations remain inside their source wire families, not extra backend collections. Editing, adding, deleting and model discovery are not available here.", 14, Ui.DIM));
+        column.addView(text("DeepSeek and z.ai configurations remain inside their source wire families, not extra backend collections. Tap a family to edit its groups and keys; model discovery is not available yet.", 14, Ui.DIM));
         scroll.addView(column);
         root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         setContentView(root);
@@ -256,7 +261,7 @@ public final class CpaProvidersActivity extends Activity {
                         for (CpaProviderOverview.FamilyCount family : complete.families) {
                             counts.get(family.family).setText(family.groups + " configured groups · " + family.keyEntries + " configured key entries");
                             rows.get(family.family).setContentDescription(label(family.family) + ". " + family.groups
-                                    + " configured groups. " + family.keyEntries + " configured key entries. Includes disabled entries.");
+                                    + " configured groups. " + family.keyEntries + " configured key entries. Includes disabled entries. Double tap to edit.");
                         }
                         state.setText(complete.totalGroups == 0 && complete.totalKeyEntries == 0
                                 ? "Loaded: no configured provider entries. All eight families are empty. This is not a health check."
@@ -347,7 +352,7 @@ public final class CpaProvidersActivity extends Activity {
             default: return "The guarded provider read did not complete. No raw configuration or server error is displayed.";
         }
     }
-    private static String label(CpaProviderRules.Family family) {
+    static String label(CpaProviderRules.Family family) {
         switch (family) {
             case CODEX: return "Codex";
             case OPENAI: return "OpenAI compatible";
