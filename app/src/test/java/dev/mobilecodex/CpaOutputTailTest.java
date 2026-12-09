@@ -104,6 +104,23 @@ public class CpaOutputTailTest {
         assertEquals(java.util.Collections.singletonList(CpaOutputTail.OVERLONG_LINE), tail.lines());
         assertEquals(CpaOutputTail.OVERLONG_LINE, tail.render());
     }
+    @Test public void renderWithHeadKeepsTheCrashStartAndEnd() {
+        CpaOutputTail tail = new CpaOutputTail(null, null);
+        StringBuilder b = new StringBuilder();
+        for (int i = 1; i <= 600; i++) b.append("line ").append(i).append('\n');
+        byte[] bytes = b.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        tail.accept(bytes, 0, bytes.length); tail.flush();
+        String out = tail.renderWithHead();
+        assertTrue(out.startsWith("line 1\n"));
+        assertTrue(out.contains("\nline 40\n"));
+        assertFalse(out.contains("\nline 41\n"));
+        assertTrue(out.contains("… 536 lines in between"));
+        assertTrue(out.endsWith("line 600"));
+        CpaOutputTail small = new CpaOutputTail(null, null);
+        byte[] few = "a\nb\n".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        small.accept(few, 0, few.length); small.flush();
+        assertEquals(small.render(), small.renderWithHead());
+    }
     @Test public void configJsonDropsOnlyTheSlashEscapeTheCoreRejects() throws Exception {
         // Android's org.json writes "/" as "\\/"; the core's YAML parser: "found unknown escape character".
         String android = "{\"oauth\":{\"auth-dir\":\"\\/mobilecodex\\/state\\/oauth\"},\"k\":\"a\\\"b\\\\c\\u0001\\n\"}";

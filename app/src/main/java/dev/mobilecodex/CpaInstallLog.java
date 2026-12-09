@@ -33,7 +33,7 @@ final class CpaInstallLog {
         int kept = 0;
         for (String line : lines) {
             if (line.trim().isEmpty()) continue;
-            if (++kept > 30) { step(c, n, "core.out", "(truncated)"); return; }
+            if (++kept > 90) { step(c, n, "core.out", "(truncated; full log: core_log)"); return; }
             step(c, n, "core.out", line);
         }
     }

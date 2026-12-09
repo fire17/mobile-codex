@@ -137,11 +137,13 @@ object GenieLink {
             "ping" -> JSONObject().put("ok", true).put("app", "mobilecodex").put("version", version(ctx))
                 .put("genie", GenieBinding.genie(ctx)).put("sdk", Build.VERSION.SDK_INT)
                 .put("device", "${Build.MANUFACTURER} ${Build.MODEL}").put("abis", JSONArray(Build.SUPPORTED_ABIS.toList()))
-                .put("verbs", JSONArray(listOf("ping", "status", "install_log", "app_log")))
+                .put("verbs", JSONArray(listOf("ping", "status", "install_log", "app_log", "core_log")))
             "status" -> GenieDiagnostics.status(ctx)
             "install_log" -> GenieDiagnostics.installLog(ctx, cmd.optInt("account", 1), cmd.optInt("lines", 200))
             "app_log" -> GenieDiagnostics.appLog(cmd.optInt("lines", 300))
-            else -> JSONObject().put("error", "unknown cmd").put("verbs", JSONArray(listOf("ping", "status", "install_log", "app_log")))
+            "core_log" -> GenieDiagnostics.coreLog(ctx, cmd.optInt("account", 1), cmd.optInt("run", 0),
+                cmd.optInt("lines", 400), cmd.optBoolean("head", false))
+            else -> JSONObject().put("error", "unknown cmd").put("verbs", JSONArray(listOf("ping", "status", "install_log", "app_log", "core_log")))
         }
     } catch (t: Throwable) {
         JSONObject().put("error", t.javaClass.simpleName)

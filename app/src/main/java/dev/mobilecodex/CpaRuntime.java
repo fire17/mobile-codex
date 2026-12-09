@@ -414,7 +414,8 @@ final class CpaRuntime {
             process = bound(c, p, root, script, false).start(); job.process = process;
             synchronized (slot) { slot.process = process; slot.generation = r.generation; }
             process.getOutputStream().close();
-            final CpaOutputTail tail = new CpaOutputTail(new String[]{r.managementKey, r.clientKey}, c.getApplicationInfo().dataDir);
+            final CpaOutputTail tail = new CpaOutputTail(new String[]{r.managementKey, r.clientKey}, c.getApplicationInfo().dataDir)
+                    .sink(CpaCoreLog.open(c, p.n, "start"));
             final Thread drain = tail.capture(process.getInputStream(), "cpa-output-tail");
             final Process owned = process;
             final long verifyDeadline = deadline;
@@ -446,11 +447,14 @@ final class CpaRuntime {
                 boolean exited = !alive(owned);
                 if (!stopExact(owned)) return publishCurrent(c, p, capturedRecord, slot, State.RECOVERY_REQUIRED, Reason.STOP_FAILED, port);
                 drain.join(1000);
-                String why = startDiagnostic(exited, exited ? owned.exitValue() : 0, tail.render());
+                String why = startDiagnostic(exited, exited ? owned.exitValue() : 0, tail.renderWithHead());
                 return publishCurrent(c, p, capturedRecord, slot, State.FAILED, exited ? Reason.PROCESS_EXITED : Reason.START_FAILED, port, why);
             }
             check(c, p, r, slot, epoch, job);
             if (!alive(owned) || !reply.ok() || reply.metadata == null || !r.serverId.equals(reply.metadata.serverId)) {
+                CpaInstallLog.step(c, p.n, "start.verify_fail", "alive=" + alive(owned) + " http=" + reply.status + " reason=" + reply.reason
+                        + " metadata=" + (reply.metadata != null) + " serverIdMatch=" + (reply.metadata != null && r.serverId.equals(reply.metadata.serverId)));
+                CpaInstallLog.tail(c, p.n, "core.out", tail.renderWithHead());
                 if (!stopExact(owned)) return publishCurrent(c, p, capturedRecord, slot, State.RECOVERY_REQUIRED, Reason.STOP_FAILED, port);
                 return publishCurrent(c, p, capturedRecord, slot, State.RECOVERY_REQUIRED,
                         reply.status == 401 || reply.status == 403 ? Reason.AUTH_REJECTED : Reason.IDENTITY_UNVERIFIED, port);
@@ -715,7 +719,8 @@ final class CpaRuntime {
         Process process = bound(c, p, root, script, true).start(); job.process = process;
         process.getOutputStream().close();
         // Capture (redacted, bounded) instead of discarding: a failed proot setup must say why (Tami AC71B1BA).
-        CpaOutputTail tail = new CpaOutputTail(new String[]{r.managementKey, r.clientKey}, c.getApplicationInfo().dataDir);
+        CpaOutputTail tail = new CpaOutputTail(new String[]{r.managementKey, r.clientKey}, c.getApplicationInfo().dataDir)
+                .sink(CpaCoreLog.open(c, p.n, "setup"));
         Thread drain = tail.capture(process.getInputStream(), "cpa-setup-tail");
         boolean ok = false;
         try {
